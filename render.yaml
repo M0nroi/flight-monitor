@@ -1,11 +1,10 @@
 # Render Blueprint — FlyDeal Intelligence (Flight Monitor)
 # Deploy 1-clique no Render: New -> Blueprint -> conecte seu repositório GitHub.
 #
-# ATENÇÃO NO PLANO FREE:
-# - O plano Free oferece 750h/mês (suficiente para 1 serviço ficar 24/7 usando Keep-Alive em /healthz).
-# - O disco do plano Free é efêmero (reseta ao reiniciar/redeployar).
-# - Para persistência real do SQLite no Render, use plan: starter + descomente o bloco "disk" abaixo,
-#   ou hospede o mesmo Dockerfile em Oracle Cloud Always Free / VPS com volume persistente.
+# Com Turso Cloud configurado (TURSO_DATABASE_URL + TURSO_AUTH_TOKEN):
+# - 100% dos voos, estratégias 18M e config.json ficam salvos na nuvem (zero perda de dados no plano Free!).
+# - Com Keep-Alive pingando /healthz a cada 10 min (UptimeRobot/cron-job.org), o serviço fica 24/7
+#   dentro das 750h/mês gratuitas do Render Free.
 
 services:
   - type: web
@@ -18,12 +17,9 @@ services:
     envVars:
       - key: HOST
         value: 0.0.0.0
-      - key: FLIGHT_MONITOR_DATA_DIR
-        value: /app/data
-      # Descomente se habilitar o disco persistente abaixo (plano pago Starter+):
-      # - key: FLIGHT_MONITOR_DATA_DIR
-      #   value: /var/data
-    # disk:
-    #   name: flight-monitor-data
-    #   mountPath: /var/data
-    #   sizeGB: 2
+      - key: PORT
+        value: "10000"
+      - key: TURSO_DATABASE_URL
+        sync: false
+      - key: TURSO_AUTH_TOKEN
+        sync: false
