@@ -195,10 +195,18 @@ export default function App() {
     ]);
   }, [workspace, activeDestCode, originFilter, fetchOverviewAndConfig, fetchWorkspaceData, refreshValidation]);
 
-  // Checagem inicial pós-load / F5
+  // Carrega dados do workspace ativo quando trocar aba, destino ou origem (sem re-disparar auditoria inteira!)
+  useEffect(() => {
+    fetchWorkspaceData(workspace, activeDestCode, originFilter);
+  }, [fetchWorkspaceData, workspace, activeDestCode, originFilter]);
+
+  // Recarrega overview + config apenas quando a origem mudar
   useEffect(() => {
     fetchOverviewAndConfig(originFilter);
-    fetchWorkspaceData(workspace, activeDestCode, originFilter);
+  }, [fetchOverviewAndConfig, originFilter]);
+
+  // Boot inicial único (pós-load / F5): status de background jobs + auditoria inicial
+  useEffect(() => {
     refreshValidation();
 
     fetch("/api/monitor/status")
@@ -245,7 +253,7 @@ export default function App() {
         }
       })
       .catch(() => {});
-  }, [fetchOverviewAndConfig, fetchWorkspaceData, refreshValidation, workspace, activeDestCode, originFilter]);
+  }, [refreshValidation]);
 
   // Polling contínuo persistente enquanto qualquer varredura ou busca estiver ativa
   useEffect(() => {
@@ -497,6 +505,11 @@ export default function App() {
   const handleTriggerScan = async (force = true) => {
     try {
       const res = await fetch(`/api/scan?force=${force}`, { method: "POST" });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => "");
+        pushToast(`Erro ao iniciar varredura (HTTP ${res.status})${errText ? `: ${errText.slice(0, 80)}` : ""}`, "error");
+        return;
+      }
       const data = await res.json();
       if (data.status === "busy") {
         pushToast(data.message, "warning");
@@ -506,8 +519,9 @@ export default function App() {
       prevScanRunningRef.current = true;
       const stRes = await fetch("/api/scan/status");
       if (stRes.ok) setScanStatus(await stRes.json());
-    } catch {
-      pushToast("Erro ao iniciar varredura.", "error");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "";
+      pushToast(`Erro ao iniciar varredura${msg ? ` (${msg})` : "."}`, "error");
     }
   };
 
@@ -524,6 +538,11 @@ export default function App() {
   const handleTriggerRecScan = async (force = true) => {
     try {
       const res = await fetch(`/api/recommendation-scan?force=${force}`, { method: "POST" });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => "");
+        pushToast(`Erro ao iniciar análise 18M (HTTP ${res.status})${errText ? `: ${errText.slice(0, 80)}` : ""}`, "error");
+        return;
+      }
       const data = await res.json();
       if (data.status === "busy") {
         pushToast(data.message, "warning");
@@ -533,8 +552,9 @@ export default function App() {
       prevRecRunningRef.current = true;
       const stRes = await fetch("/api/recommendation-scan/status");
       if (stRes.ok) setRecStatus(await stRes.json());
-    } catch {
-      pushToast("Erro ao iniciar análise de 18 meses.", "error");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "";
+      pushToast(`Erro ao iniciar análise de 18 meses${msg ? ` (${msg})` : "."}`, "error");
     }
   };
 

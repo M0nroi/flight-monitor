@@ -6,11 +6,34 @@ persistência real em plataformas com disco efêmero como Hugging Face Spaces e 
 from collections.abc import Iterator, Mapping
 import logging
 import os
+import threading
 from typing import Any
 
 import requests
+from requests.adapters import HTTPAdapter
 
 logger = logging.getLogger("FlyDealTursoDB")
+
+# Pool HTTP compartilhado por (pipeline_url, token) para reutilizar conexões TLS Keep-Alive
+_SESSION_LOCK = threading.Lock()
+_SHARED_SESSIONS: dict[tuple[str, str], requests.Session] = {}
+
+
+def _get_shared_session(pipeline_url: str, auth_token: str) -> requests.Session:
+    key = (pipeline_url, auth_token)
+    with _SESSION_LOCK:
+        sess = _SHARED_SESSIONS.get(key)
+        if sess is None:
+            sess = requests.Session()
+            adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32, max_retries=1)
+            sess.mount("https://", adapter)
+            sess.mount("http://", adapter)
+            sess.headers.update({
+                "Authorization": f"Bearer {auth_token}",
+                "Content-Type": "application/json",
+            })
+            _SHARED_SESSIONS[key] = sess
+        return sess
 
 
 class TursoRow(Mapping[str, Any]):
@@ -155,17 +178,13 @@ class TursoCursor:
 
 
 class TursoConnection:
-    """Conexão compatível com `sqlite3.Connection` (suporta `with conn:` e `conn.execute(...)`)."""
+    """Conexão compatível com `sqlite3.Connection` reutilizando pool TLS Keep-Alive compartilhado."""
 
     def __init__(self, database_url: str, auth_token: str, timeout: float = 20.0):
         self.pipeline_url = normalize_turso_http_url(database_url)
         self.auth_token = (auth_token or "").strip()
         self.timeout = timeout
-        self._session = requests.Session()
-        self._session.headers.update({
-            "Authorization": f"Bearer {self.auth_token}",
-            "Content-Type": "application/json",
-        })
+        self._session = _get_shared_session(self.pipeline_url, self.auth_token)
 
     def _send_pipeline(self, reqs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         resp = self._session.post(
@@ -194,14 +213,11 @@ class TursoConnection:
         return cur.execute(sql, params)
 
     def commit(self) -> None:
-        # Cada statement/batch já é confirmado automaticamente no pipeline HTTP
         return None
 
     def close(self) -> None:
-        try:
-            self._session.close()
-        except Exception:
-            pass
+        # Mantém o pool compartilhado aberto para próximas queries
+        return None
 
     def __enter__(self) -> "TursoConnection":
         return self

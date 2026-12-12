@@ -4,7 +4,7 @@ Fornece API validada para o frontend React + shadcn/ui, cálculo de Smart Score,
 Termômetro de Decisão, Ranking por País, Multi-Origem (GRU/VCP), Aeroportos Metropolitanos,
 Auto-Pilot em background e Auditoria de Dados em tempo real.
 """
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import logging
 import os
@@ -111,7 +111,39 @@ monitor_state: dict[str, Any] = {
 monitor_stop_event = threading.Event()
 
 
+_config_cache_lock = threading.Lock()
+_config_cache: tuple[float, dict[str, Any] | None] = (0.0, None)
+_validation_cache_lock = threading.Lock()
+_validation_cache: tuple[float, dict[str, Any] | None] = (0.0, None)
+
+
+def _ensure_future_date_window(dep_start: str | None, dep_end: str | None) -> tuple[str, str]:
+    """Garante que a janela de varredura nunca fique no passado (ajusta mantendo largura se expirada)."""
+    today = datetime.now().date()
+    min_start = today + timedelta(days=2)
+    try:
+        s_dt = datetime.strptime((dep_start or "").strip(), "%Y-%m-%d").date()
+        e_dt = datetime.strptime((dep_end or "").strip(), "%Y-%m-%d").date()
+    except Exception:
+        s_dt = min_start
+        e_dt = min_start + timedelta(days=7)
+
+    span = max(1, min(30, (e_dt - s_dt).days))
+    if s_dt < min_start:
+        s_dt = min_start
+        if e_dt < s_dt:
+            e_dt = s_dt + timedelta(days=span)
+    return s_dt.strftime("%Y-%m-%d"), e_dt.strftime("%Y-%m-%d")
+
+
 def load_config() -> dict[str, Any]:
+    global _config_cache
+    now = time.time()
+    with _config_cache_lock:
+        ts, cached = _config_cache
+        if cached is not None and (now - ts) < 20.0:
+            return json.loads(json.dumps(cached))
+
     cfg: dict[str, Any] = {}
     if getattr(history_engine, "use_turso", False):
         remote_cfg = history_engine.get_setting("config")
@@ -129,10 +161,13 @@ def load_config() -> dict[str, Any]:
 
     search_cfg = cfg.setdefault("search", {})
     search_cfg["smart_routing"] = normalize_smart_routing_config(search_cfg.get("smart_routing"))
+    with _config_cache_lock:
+        _config_cache = (time.time(), json.loads(json.dumps(cfg)))
     return cfg
 
 
 def save_config(cfg: dict[str, Any]) -> None:
+    global _config_cache, _validation_cache
     search_cfg = cfg.setdefault("search", {})
     search_cfg["smart_routing"] = normalize_smart_routing_config(search_cfg.get("smart_routing"))
     try:
@@ -142,6 +177,10 @@ def save_config(cfg: dict[str, Any]) -> None:
         logger.warning(f"Aviso ao gravar {CONFIG_PATH} em disco: {exc}")
     if getattr(history_engine, "use_turso", False):
         history_engine.set_setting("config", cfg)
+    with _config_cache_lock:
+        _config_cache = (time.time(), json.loads(json.dumps(cfg)))
+    with _validation_cache_lock:
+        _validation_cache = (0.0, None)
 
 
 def _get_all_active_airport_codes(destinations: list[dict[str, Any]]) -> list[str]:
@@ -177,8 +216,10 @@ def run_full_scan_sync():
     kiwi_provider.api_key = kiwi_key
     search_cfg = cfg.get("search", {})
     destinations = search_cfg.get("destinations", [])
-    dep_start = search_cfg.get("departure_start_date")
-    dep_end = search_cfg.get("departure_end_date")
+    dep_start, dep_end = _ensure_future_date_window(
+        search_cfg.get("departure_start_date"),
+        search_cfg.get("departure_end_date"),
+    )
     adults = search_cfg.get("adults", 1)
     children = search_cfg.get("children", 0)
     infants_on_lap = search_cfg.get("infants_on_lap", 0)
@@ -346,13 +387,13 @@ async def serve_dashboard():
 
 
 @app.get("/api/config")
-async def get_config():
+def get_config():
     """Retorna os parâmetros de configuração."""
     return load_config()
 
 
 @app.post("/api/config")
-async def update_config(cfg: dict[str, Any]):
+def update_config(cfg: dict[str, Any]):
     """Atualiza as configurações e destinos."""
     save_config(cfg)
     mon = cfg.get("monitoring", {})
@@ -362,13 +403,13 @@ async def update_config(cfg: dict[str, Any]):
 
 
 @app.get("/api/monitor/status")
-async def get_monitor_status():
+def get_monitor_status():
     """Retorna o estado atual do Auto-Pilot."""
     return monitor_state
 
 
 @app.post("/api/monitor/toggle")
-async def toggle_monitor(enabled: bool | None = None, interval_minutes: int | None = None):
+def toggle_monitor(enabled: bool | None = None, interval_minutes: int | None = None):
     """Ativa ou desativa o monitoramento contínuo (Auto-Pilot) persistindo no config.json."""
     cfg = load_config()
     mon = cfg.setdefault("monitoring", {})
@@ -471,7 +512,7 @@ def resolve_country(code: str, name: str) -> tuple[str, str]:
 
 
 @app.get("/api/deals")
-async def get_deals(origin: str | None = None):
+def get_deals(origin: str | None = None):
     """
     Retorna super promoções deduplicadas filtradas pelos destinos ativos do config.json,
     já enriquecidas com Smart Score, preço por pessoa e links validados.
@@ -522,7 +563,7 @@ async def get_deals(origin: str | None = None):
 
 
 @app.get("/api/overview")
-async def get_overview(origin: str | None = None):
+def get_overview(origin: str | None = None):
     """Retorna visão geral de todos os destinos com mediana, termômetro de decisão e melhor voo validado."""
     cfg = load_config()
     kiwi_provider.api_key = cfg.get("providers", {}).get("kiwi_api_key", "").strip()
@@ -590,7 +631,7 @@ async def get_overview(origin: str | None = None):
 
 
 @app.get("/api/country-rankings")
-async def get_country_rankings(origin: str | None = None):
+def get_country_rankings(origin: str | None = None):
     """
     Retorna a tabela de ranking por país pesquisado, ordenando do país com menor tarifa
     para o mais caro, com média ponderada real, mediana, links validados e insights inteligentes.
@@ -783,7 +824,7 @@ async def get_country_rankings(origin: str | None = None):
 
 
 @app.get("/api/flights/{dest_code}")
-async def get_destination_flights(dest_code: str, origin: str | None = None):
+def get_destination_flights(dest_code: str, origin: str | None = None):
     """Retorna estatísticas robustas, termômetro de compra, ranking deduplicado com Smart Score e validação."""
     cfg = load_config()
     kiwi_provider.api_key = cfg.get("providers", {}).get("kiwi_api_key", "").strip()
@@ -891,11 +932,19 @@ async def get_destination_flights(dest_code: str, origin: str | None = None):
 
 
 @app.get("/api/health/validation")
-async def validate_system_health():
+def validate_system_health(force: bool = False):
     """
-    Endpoint de auditoria ponta-a-ponta: verifica integridade do SQLite, links de compra,
+    Endpoint de auditoria ponta-a-ponta: verifica integridade do banco, links de compra,
     ausência de duplicatas reais em cada lista e sincronização de passageiros/bagagens em toda a API.
+    Usa cache curto (30s) para evitar dezenas de queries redundantes em nuvem.
     """
+    global _validation_cache
+    if not force:
+        with _validation_cache_lock:
+            ts, cached = _validation_cache
+            if cached is not None and (time.time() - ts) < 30.0:
+                return cached
+
     cfg = load_config()
     search_cfg = cfg.get("search", {})
     destinations = search_cfg.get("destinations", [])
@@ -908,8 +957,8 @@ async def validate_system_health():
     )
 
     # Audita ao vivo cada domínio no seu escopo para detectar duplicatas reais sem falsos positivos cruzados
-    country_resp = await get_country_rankings(origin="ALL")
-    deals_resp = await get_deals(origin="ALL")
+    country_resp = get_country_rankings(origin="ALL")
+    deals_resp = get_deals(origin="ALL")
 
     country_items: list[dict[str, Any]] = []
     for r in country_resp.get("rankings", []):
@@ -926,8 +975,8 @@ async def validate_system_health():
     bm_audit = audit_payload_batch(bm_items, search_cfg)
 
     sample_dest_audits = []
-    for d in destinations[:3]:
-        d_resp = await get_destination_flights(d.get("code", "LIS"), origin="ALL")
+    for d in destinations[:2]:
+        d_resp = get_destination_flights(d.get("code", "LIS"), origin="ALL")
         sample_dest_audits.append(d_resp["validation"])
 
     all_audits = [deals_audit, countries_audit, bm_audit, *sample_dest_audits]
@@ -955,7 +1004,7 @@ async def validate_system_health():
     is_valid = len(warnings) == 0 and valid_total == checked_total and dupes_total == 0
     valid_pct = round((valid_total / checked_total) * 100.0, 1) if checked_total > 0 else 100.0
 
-    return {
+    report = {
         "status": "ok" if is_valid else "warning",
         "is_valid": is_valid,
         "valid_links_pct": valid_pct,
@@ -982,11 +1031,14 @@ async def validate_system_health():
         },
         "checked_at": datetime.now().isoformat(),
     }
+    with _validation_cache_lock:
+        _validation_cache = (time.time(), report)
+    return report
 
 
 @app.post("/api/scan")
-async def trigger_scan(background_tasks: BackgroundTasks, force: bool = False):
-    """Gatilho para iniciar uma nova varredura em background."""
+def trigger_scan(force: bool = False):
+    """Gatilho imediato (thread daemon não-bloqueante) para iniciar nova varredura em background."""
     if scan_state["is_running"]:
         return {"status": "running", "message": "Varredura já está em andamento."}
     if recommendation_state["is_running"]:
@@ -996,12 +1048,12 @@ async def trigger_scan(background_tasks: BackgroundTasks, force: bool = False):
         else:
             return {"status": "busy", "message": "A análise de 18 meses está em andamento. Pare-a antes ou use Forçar."}
 
-    background_tasks.add_task(run_full_scan_sync)
+    threading.Thread(target=run_full_scan_sync, daemon=True).start()
     return {"status": "started", "message": "Varredura iniciada em segundo plano!"}
 
 
 @app.get("/api/scan/status")
-async def get_scan_status():
+def get_scan_status():
     """Consulta o progresso da varredura atual."""
     return scan_state
 
@@ -1119,7 +1171,7 @@ def run_recommendation_scan_sync():
 
 
 @app.post("/api/scan/stop")
-async def stop_scan():
+def stop_scan():
     """Interrompe imediatamente a varredura principal em andamento."""
     if scan_state["is_running"]:
         scan_cancel_event.set()
@@ -1128,7 +1180,7 @@ async def stop_scan():
 
 
 @app.post("/api/recommendation-scan/stop")
-async def stop_recommendation_scan():
+def stop_recommendation_scan():
     """Interrompe imediatamente a análise de recomendação de melhor mês em andamento."""
     if recommendation_state["is_running"]:
         recommendation_cancel_event.set()
@@ -1137,8 +1189,8 @@ async def stop_recommendation_scan():
 
 
 @app.post("/api/recommendation-scan")
-async def trigger_recommendation_scan(background_tasks: BackgroundTasks, force: bool = False):
-    """Dispara varredura inteligente de 18 meses para identificar o melhor mês para viajar."""
+def trigger_recommendation_scan(force: bool = False):
+    """Dispara varredura inteligente de 18 meses em thread daemon não-bloqueante."""
     if recommendation_state["is_running"]:
         return {"status": "running", "message": "Varredura de recomendação já está em andamento."}
     if scan_state["is_running"]:
@@ -1148,18 +1200,18 @@ async def trigger_recommendation_scan(background_tasks: BackgroundTasks, force: 
         else:
             return {"status": "busy", "message": "A varredura regular de datas está em execução. Pare-a antes ou use o modo forçado."}
 
-    background_tasks.add_task(run_recommendation_scan_sync)
+    threading.Thread(target=run_recommendation_scan_sync, daemon=True).start()
     return {"status": "started", "message": "Varredura inteligente de 18 meses iniciada!"}
 
 
 @app.get("/api/recommendation-scan/status")
-async def get_recommendation_scan_status():
+def get_recommendation_scan_status():
     """Consulta o progresso da varredura de recomendação."""
     return recommendation_state
 
 
 @app.get("/api/best-months/{dest_code}")
-async def get_best_months(dest_code: str, origin: str | None = None):
+def get_best_months(dest_code: str, origin: str | None = None):
     """Retorna análise mensal completa dos próximos 18 meses para um destino."""
     cfg = load_config()
     kiwi_provider.api_key = cfg.get("providers", {}).get("kiwi_api_key", "").strip()
@@ -1220,7 +1272,7 @@ def _build_default_destination(code: str, name: str = "", alert_price: float | N
 
 
 @app.post("/api/origins/manage")
-async def manage_origin(code: str, name: str = "", action: str = "add"):
+def manage_origin(code: str, name: str = "", action: str = "add"):
     """Adiciona, remove ou define como principal uma origem dinâmica no config.json."""
     orig_code = _validate_iata_or_400(code, "origem")
     act = (action or "add").strip().lower()
@@ -1268,7 +1320,7 @@ async def manage_origin(code: str, name: str = "", action: str = "add"):
 
 
 @app.post("/api/destinations/quick-add")
-async def quick_add_destination(code: str, name: str = "", alert_price: float | None = None):
+def quick_add_destination(code: str, name: str = "", alert_price: float | None = None):
     """Adiciona rapidamente um novo destino ao monitoramento sem duplicar códigos existentes ou alt_airports."""
     dest_code = _validate_iata_or_400(code, "destino")
     cfg = load_config()
@@ -1303,8 +1355,10 @@ def run_single_route_scan_sync(target_origins: list[str], dest_item: dict[str, A
     cfg = load_config()
     kiwi_provider.api_key = cfg.get("providers", {}).get("kiwi_api_key", "").strip()
     search_cfg = cfg.get("search", {})
-    dep_start = search_cfg.get("departure_start_date")
-    dep_end = search_cfg.get("departure_end_date")
+    dep_start, dep_end = _ensure_future_date_window(
+        search_cfg.get("departure_start_date"),
+        search_cfg.get("departure_end_date"),
+    )
     adults = search_cfg.get("adults", 1)
     children = search_cfg.get("children", 0)
     infants_on_lap = search_cfg.get("infants_on_lap", 0)
@@ -1425,8 +1479,7 @@ def run_single_route_scan_sync(target_origins: list[str], dest_item: dict[str, A
 
 
 @app.post("/api/scan/route")
-async def trigger_single_route_scan(
-    background_tasks: BackgroundTasks,
+def trigger_single_route_scan(
     destination: str,
     origin: str = "ALL",
     dest_name: str = "",
@@ -1486,7 +1539,11 @@ async def trigger_single_route_scan(
         else:
             return {"status": "busy", "message": "Já existe uma varredura em andamento. Use force=true para priorizar esta rota."}
 
-    background_tasks.add_task(run_single_route_scan_sync, target_origins, dest_item, scan_mode)
+    threading.Thread(
+        target=run_single_route_scan_sync,
+        args=(target_origins, dest_item, scan_mode),
+        daemon=True,
+    ).start()
     return {
         "status": "started",
         "mode": scan_mode,
@@ -1507,7 +1564,7 @@ class SmartStrategyScanRequest(BaseModel):
 
 
 @app.get("/api/strategies")
-async def get_smart_strategies(
+def get_smart_strategies(
     origin: str | None = None,
     destination: str | None = None,
     max_jumps: int | None = None,
@@ -1614,7 +1671,7 @@ async def get_smart_strategies(
 
 
 @app.post("/api/strategies/scan")
-async def trigger_smart_strategies_scan(req: SmartStrategyScanRequest, background_tasks: BackgroundTasks):
+def trigger_smart_strategies_scan(req: SmartStrategyScanRequest):
     """
     Dispara análise inteligente de Estratégias & Jumps (18 meses) para destinos configurados.
     - fetch_live=False: executa instantaneamente sobre todo o histórico SQLite.
@@ -1668,16 +1725,19 @@ async def trigger_smart_strategies_scan(req: SmartStrategyScanRequest, backgroun
     if smart_router.get_status().get("is_running"):
         return {"status": "running", "is_running": True, "message": "Garimpo de estratégias já está em andamento."}
 
-    background_tasks.add_task(
-        smart_router.run_configured_18m_scan,
-        cfg,
-        origins_override,
-        dests_override,
-        sr_cfg["max_jumps"],
-        sr_cfg["transfer_buffer_days"],
-        sr_cfg["preferred_hubs"],
-        True,
-    )
+    threading.Thread(
+        target=smart_router.run_configured_18m_scan,
+        args=(
+            cfg,
+            origins_override,
+            dests_override,
+            sr_cfg["max_jumps"],
+            sr_cfg["transfer_buffer_days"],
+            sr_cfg["preferred_hubs"],
+            True,
+        ),
+        daemon=True,
+    ).start()
     return {
         "status": "started",
         "is_running": True,
@@ -1687,19 +1747,19 @@ async def trigger_smart_strategies_scan(req: SmartStrategyScanRequest, backgroun
 
 
 @app.get("/api/strategies/status")
-async def get_smart_strategies_status():
+def get_smart_strategies_status():
     """Retorna progresso em tempo real do motor de Estratégias & Jumps."""
     return smart_router.get_status()
 
 
 @app.post("/api/strategies/stop")
-async def stop_smart_strategies():
+def stop_smart_strategies():
     """Interrompe a execução em andamento do motor de Estratégias & Jumps."""
     return smart_router.stop()
 
 
 @app.post("/api/search/advanced/start")
-async def start_advanced_search(req: AdvancedSearchRequest):
+def start_advanced_search(req: AdvancedSearchRequest):
     """Executa busca avançada (Flexível/Matriz, Combo Multi-Salto ou Open-Jaw) retornando seed imediato."""
     cfg = load_config()
     kiwi_provider.api_key = cfg.get("providers", {}).get("kiwi_api_key", "").strip()
@@ -1707,13 +1767,13 @@ async def start_advanced_search(req: AdvancedSearchRequest):
 
 
 @app.get("/api/search/advanced/status")
-async def get_advanced_search_status():
+def get_advanced_search_status():
     """Retorna o estado, resultados, matriz, combos e validação da busca avançada atual."""
     return adv_search_engine.get_state()
 
 
 @app.post("/api/search/advanced/stop")
-async def stop_advanced_search():
+def stop_advanced_search():
     """Interrompe a busca avançada ao vivo em execução."""
     return adv_search_engine.stop()
 
