@@ -373,6 +373,7 @@ class GoogleFlightsProvider(BaseFlightProvider):
                     seat_type=seat_type,
                     deep_link=deep_link,
                 )
+                del html
                 if offers:
                     break
 

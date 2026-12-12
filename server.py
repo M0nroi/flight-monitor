@@ -5,6 +5,7 @@ Termômetro de Decisão, Ranking por País, Multi-Origem (GRU/VCP), Aeroportos M
 Auto-Pilot em background e Auditoria de Dados em tempo real.
 """
 from datetime import datetime, timedelta
+import gc
 import json
 import logging
 import os
@@ -58,8 +59,10 @@ app.add_middleware(
 if os.path.isdir(STATIC_ASSETS_DIR):
     app.mount("/assets", StaticFiles(directory=STATIC_ASSETS_DIR), name="assets")
 
+IS_LOW_MEMORY_CLOUD = bool(os.environ.get("RENDER") or os.environ.get("LOW_MEMORY_MODE"))
+
 history_engine = HistoryEngine()
-flight_provider = GoogleFlightsProvider()
+flight_provider = GoogleFlightsProvider(max_retries=2 if IS_LOW_MEMORY_CLOUD else 3)
 kiwi_provider = KiwiProvider()
 smart_router = SmartRoutingEngine(
     flight_provider=flight_provider,
@@ -69,8 +72,8 @@ smart_router = SmartRoutingEngine(
 scanner = FlightScanner(
     providers=[flight_provider, kiwi_provider],
     history_engine=history_engine,
-    max_workers=3,
-    request_delay=0.3,
+    max_workers=1 if IS_LOW_MEMORY_CLOUD else 3,
+    request_delay=0.45 if IS_LOW_MEMORY_CLOUD else 0.3,
 )
 adv_search_engine = AdvancedSearchEngine(
     flight_provider=flight_provider,
@@ -311,6 +314,8 @@ def run_full_scan_sync():
                         for notifier in notifiers:
                             if notifier.is_configured:
                                 notifier.send_alert(offer, alert_price=alert_price)
+                del offers
+                gc.collect()
 
     except Exception as exc:
         logger.error(f"Erro durante varredura: {exc}", exc_info=True)
@@ -1142,6 +1147,7 @@ def run_recommendation_scan_sync():
                     logger.info("Varredura de recomendação interrompida durante o destino.")
                     recommendation_state["error"] = "Interrompida pelo usuário"
                     break
+                gc.collect()
 
         # Fase Inteligente Pós-18M: descobre Estratégias & Jumps (padrão 1 salto, configurável até 3)
         sr_cfg = normalize_smart_routing_config(search_cfg.get("smart_routing"))

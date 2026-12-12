@@ -467,13 +467,14 @@ class HistoryEngine:
         min_discount_pct: float = 15.0,
         batch_avg: float | None = None,
         batch_min: float | None = None,
+        precomputed_stats: dict[str, Any] | None = None,
     ) -> FlightOffer:
         """
         Compara o voo com a mediana histórica da rota (evitando distorção de outliers)
         e classifica promoções com precisão estatística.
         """
         trip_type = "round-trip" if offer.is_round_trip else "one-way"
-        stats = self.get_route_stats(
+        stats = precomputed_stats if precomputed_stats is not None else self.get_route_stats(
             offer.origin, offer.destination, trip_type=trip_type,
             adults=offer.adults, children=offer.children,
         )
@@ -533,18 +534,27 @@ class HistoryEngine:
 
         evaluated_offers: list[FlightOffer] = []
         insert_rows: list[tuple[Any, ...]] = []
+        # Cache por rota dentro do lote: evita repetir get_route_stats centenas de vezes (crítico para Turso Cloud!)
+        stats_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
         for o in valid_offers:
+            trip_type = "round-trip" if o.is_round_trip else "one-way"
+            s_key = (o.origin, o.destination, trip_type, o.adults, o.children)
+            if s_key not in stats_cache:
+                stats_cache[s_key] = self.get_route_stats(
+                    o.origin, o.destination, trip_type=trip_type,
+                    adults=o.adults, children=o.children,
+                )
             self.evaluate_offer(
                 o,
                 alert_price=alert_price,
                 min_discount_pct=min_discount_pct,
                 batch_avg=batch_ref,
                 batch_min=batch_min,
+                precomputed_stats=stats_cache[s_key],
             )
             evaluated_offers.append(o)
 
             links = o.get_links()
-            trip_type = "round-trip" if o.is_round_trip else "one-way"
             insert_rows.append((
                 o.origin, o.destination, o.route_key, o.departure_date, o.departure_time,
                 o.return_date, trip_type, o.price, o.currency, o.airlines_str, o.stops,

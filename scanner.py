@@ -72,31 +72,33 @@ class FlightScanner:
         if not self.providers:
             return results
 
-        if len(self.providers) == 1:
-            provider = self.providers[0]
-            try:
+        if len(self.providers) == 1 or self.max_workers <= 1:
+            for provider in self.providers:
                 if cancel_event and cancel_event.is_set():
-                    return []
-                self._wait_for_rate_limit()
-                if cancel_event and cancel_event.is_set():
-                    return []
-                return provider.search(
-                    origin=origin,
-                    destination=dest,
-                    departure_date=dep_date,
-                    return_date=ret_date,
-                    adults=adults,
-                    children=children,
-                    infants_on_lap=infants_on_lap,
-                    carry_on_bags=carry_on_bags,
-                    checked_bags=checked_bags,
-                    currency=currency,
-                    seat_type=seat_type,
-                    max_stops=max_stops,
-                )
-            except Exception as e:
-                logger.debug(f"Aviso no provedor {provider.name} ({dep_date} - {ret_date}): {e}")
-                return []
+                    break
+                try:
+                    self._wait_for_rate_limit()
+                    if cancel_event and cancel_event.is_set():
+                        break
+                    res = provider.search(
+                        origin=origin,
+                        destination=dest,
+                        departure_date=dep_date,
+                        return_date=ret_date,
+                        adults=adults,
+                        children=children,
+                        infants_on_lap=infants_on_lap,
+                        carry_on_bags=carry_on_bags,
+                        checked_bags=checked_bags,
+                        currency=currency,
+                        seat_type=seat_type,
+                        max_stops=max_stops,
+                    )
+                    if res:
+                        results.extend(res)
+                except Exception as e:
+                    logger.debug(f"Aviso no provedor {provider.name} ({dep_date} - {ret_date}): {e}")
+            return results
 
         # Disparo concorrente paralelo entre todos os provedores ativos (ex: Google Flights + Kiwi)
         def _fetch_from_provider(p: BaseFlightProvider) -> list[FlightOffer]:
