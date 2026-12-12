@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Check, ChevronsUpDown, Plus, Search } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
@@ -20,7 +21,19 @@ interface AirportComboboxProps {
   options: ComboboxOption[];
   placeholder?: string;
   allowCustomIata?: boolean;
+  selectedValues?: string[];
+  keepOpenOnSelect?: boolean;
+  buttonLabelOverride?: string;
+  compact?: boolean;
   onSelect: (value: string, option?: ComboboxOption) => void;
+}
+
+interface PopoverCoords {
+  top: number;
+  left: number;
+  width: number;
+  maxHeight: number;
+  openUpward: boolean;
 }
 
 export function AirportCombobox({
@@ -29,29 +42,75 @@ export function AirportCombobox({
   options,
   placeholder = "Buscar cidade, país ou IATA...",
   allowCustomIata = true,
+  selectedValues,
+  keepOpenOnSelect = false,
+  buttonLabelOverride,
+  compact = false,
   onSelect,
 }: AirportComboboxProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const containerRef = useRef<HTMLDivElement>(null);
+  const [coords, setCoords] = useState<PopoverCoords | null>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
+  const selectedSet = useMemo(() => {
+    if (selectedValues && selectedValues.length > 0) {
+      return new Set(selectedValues.map((v) => v.toUpperCase()));
+    }
+    return new Set([value.toUpperCase()]);
+  }, [selectedValues, value]);
+
+  const updatePosition = useCallback(() => {
+    const btn = triggerRef.current;
+    if (!btn) return;
+    const rect = btn.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const desiredWidth = Math.max(rect.width, 280);
+    const width = Math.min(desiredWidth, vw - 16);
+    const left = Math.max(8, Math.min(rect.left, vw - width - 8));
+
+    const spaceBelow = vh - rect.bottom - 12;
+    const spaceAbove = rect.top - 12;
+    const openUpward = spaceBelow < 240 && spaceAbove > spaceBelow;
+    const maxHeight = Math.max(180, Math.min(340, openUpward ? spaceAbove - 8 : spaceBelow - 8));
+    const top = openUpward ? Math.max(8, rect.top - 6) : rect.bottom + 6;
+
+    setCoords({ top, left, width, maxHeight, openUpward });
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    updatePosition();
+    const onScrollOrResize = () => updatePosition();
+    window.addEventListener("scroll", onScrollOrResize, true);
+    window.addEventListener("resize", onScrollOrResize);
+    return () => {
+      window.removeEventListener("scroll", onScrollOrResize, true);
+      window.removeEventListener("resize", onScrollOrResize);
+    };
+  }, [open, updatePosition]);
+
   useEffect(() => {
-    const onDocClick = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
+    if (!open) return;
+    const onDocMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (triggerRef.current?.contains(target)) return;
+      if (popoverRef.current?.contains(target)) return;
+      setOpen(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") setOpen(false);
     };
-    document.addEventListener("mousedown", onDocClick);
+    document.addEventListener("mousedown", onDocMouseDown);
     document.addEventListener("keydown", onKeyDown);
     return () => {
-      document.removeEventListener("mousedown", onDocClick);
+      document.removeEventListener("mousedown", onDocMouseDown);
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, []);
+  }, [open]);
 
   useEffect(() => {
     if (open) {
@@ -93,7 +152,12 @@ export function AirportCombobox({
 
   const pickOption = (val: string, opt?: ComboboxOption) => {
     onSelect(val, opt);
-    setOpen(false);
+    if (!keepOpenOnSelect) {
+      setOpen(false);
+    } else {
+      setQuery("");
+      setTimeout(() => inputRef.current?.focus(), 10);
+    }
   };
 
   const renderGroup = (title: string, list: ComboboxOption[]) => {
@@ -104,7 +168,7 @@ export function AirportCombobox({
           {title}
         </div>
         {list.map((opt) => {
-          const isActive = opt.value.toUpperCase() === value.toUpperCase();
+          const isActive = selectedSet.has(opt.value.toUpperCase());
           return (
             <button
               key={opt.value}
@@ -136,7 +200,7 @@ export function AirportCombobox({
                     {opt.priceBadge}
                   </span>
                 )}
-                {isActive && <Check className="h-3.5 w-3.5 text-primary" />}
+                {isActive && <Check className="h-3.5 w-3.5 text-emerald-400" />}
               </div>
             </button>
           );
@@ -145,30 +209,105 @@ export function AirportCombobox({
     );
   };
 
+  const popoverNode =
+    open && coords
+      ? createPortal(
+          <div
+            ref={popoverRef}
+            style={{
+              position: "fixed",
+              left: coords.left,
+              width: coords.width,
+              top: coords.openUpward ? undefined : coords.top,
+              bottom: coords.openUpward ? window.innerHeight - coords.top : undefined,
+              zIndex: 9999,
+              backgroundColor: "#0b1220",
+            }}
+            className="rounded-xl border border-slate-700/90 bg-[#0b1220] p-1.5 text-popover-foreground shadow-[0_24px_64px_rgba(0,0,0,0.85)] ring-1 ring-white/10"
+          >
+            <div className="relative mb-1 border-b border-border/70 pb-1.5">
+              <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-muted-foreground" />
+              <input
+                ref={inputRef}
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    if (customIata) {
+                      pickOption(customIata);
+                    } else if (filtered.length > 0) {
+                      pickOption(filtered[0].value, filtered[0]);
+                    }
+                  }
+                }}
+                placeholder={placeholder}
+                className="h-8 w-full rounded-lg bg-secondary/80 pl-8 pr-3 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+              />
+            </div>
+
+            <div
+              style={{ maxHeight: Math.max(140, coords.maxHeight - 48) }}
+              className="overflow-y-auto px-0.5"
+            >
+              {customIata && (
+                <button
+                  type="button"
+                  onClick={() => pickOption(customIata)}
+                  className="mb-1 flex w-full items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-2 text-left text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Usar código IATA "{customIata}"
+                </button>
+              )}
+
+              {renderGroup("Visões Rápidas", grouped.special)}
+              {renderGroup("Monitorados Atualmente", grouped.monitored)}
+              {renderGroup("Catálogo Global de Aeroportos", grouped.catalog)}
+
+              {filtered.length === 0 && !customIata && (
+                <div className="py-6 text-center text-xs text-muted-foreground">
+                  Nenhum aeroporto encontrado. Digite um código IATA de 3 letras (ex: LAX) para adicionar.
+                </div>
+              )}
+            </div>
+          </div>,
+          document.body
+        )
+      : null;
+
   return (
-    <div ref={containerRef} className="relative min-w-0 flex-1">
-      <span className="mb-1 block text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
-        {label}
-      </span>
+    <div className="relative min-w-0 flex-1">
+      {label && (
+        <span className="mb-1 block text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+          {label}
+        </span>
+      )}
       <button
+        ref={triggerRef}
         type="button"
         onClick={() => setOpen((o) => !o)}
         className={cn(
-          "flex h-10 w-full items-center justify-between gap-2 rounded-xl border border-input bg-secondary/50 px-3 text-left text-xs transition-all hover:border-primary/50 hover:bg-secondary/75 focus:outline-none focus:ring-2 focus:ring-ring",
+          "flex w-full items-center justify-between gap-2 rounded-xl border border-input bg-secondary/50 text-left text-xs transition-all hover:border-primary/50 hover:bg-secondary/75 focus:outline-none focus:ring-2 focus:ring-ring",
+          compact ? "h-8 px-2.5" : "h-10 px-3",
           open && "border-primary ring-2 ring-primary/30"
         )}
       >
         <div className="flex min-w-0 items-center gap-2">
-          {currentOption?.flag && <span className="shrink-0 text-base">{currentOption.flag}</span>}
-          <Badge variant="default" className="shrink-0 font-mono text-[11px]">
-            {currentOption?.codeBadge || value}
-          </Badge>
+          {!buttonLabelOverride && currentOption?.flag && (
+            <span className="shrink-0 text-base">{currentOption.flag}</span>
+          )}
+          {!buttonLabelOverride && (
+            <Badge variant="default" className="shrink-0 font-mono text-[11px]">
+              {currentOption?.codeBadge || value}
+            </Badge>
+          )}
           <span className="truncate font-semibold text-foreground">
-            {currentOption?.label || value}
+            {buttonLabelOverride || currentOption?.label || value}
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
-          {currentOption?.priceBadge && (
+          {!buttonLabelOverride && currentOption?.priceBadge && (
             <span className="hidden font-mono text-[11px] font-bold text-emerald-400 sm:inline">
               {currentOption.priceBadge}
             </span>
@@ -177,53 +316,7 @@ export function AirportCombobox({
         </div>
       </button>
 
-      {open && (
-        <div className="absolute left-0 right-0 z-50 mt-1.5 rounded-xl border border-border bg-popover p-1.5 shadow-2xl">
-          <div className="relative mb-1 border-b border-border/70 pb-1.5">
-            <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-muted-foreground" />
-            <input
-              ref={inputRef}
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  if (customIata) {
-                    pickOption(customIata);
-                  } else if (filtered.length > 0) {
-                    pickOption(filtered[0].value, filtered[0]);
-                  }
-                }
-              }}
-              placeholder={placeholder}
-              className="h-8 w-full rounded-lg bg-secondary/70 pl-8 pr-3 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-primary"
-            />
-          </div>
-
-          <div className="max-h-72 overflow-y-auto px-0.5">
-            {customIata && (
-              <button
-                type="button"
-                onClick={() => pickOption(customIata)}
-                className="mb-1 flex w-full items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-2 text-left text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                Usar código IATA "{customIata}"
-              </button>
-            )}
-
-            {renderGroup("Visões Rápidas", grouped.special)}
-            {renderGroup("Monitorados Atualmente", grouped.monitored)}
-            {renderGroup("Catálogo Global de Aeroportos", grouped.catalog)}
-
-            {filtered.length === 0 && !customIata && (
-              <div className="py-6 text-center text-xs text-muted-foreground">
-                Nenhum aeroporto encontrado. Digite um código IATA de 3 letras (ex: LAX) para adicionar.
-              </div>
-            )}
-          </div>
-        </div>
-      )}
+      {popoverNode}
     </div>
   );
 }

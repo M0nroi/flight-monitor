@@ -17,10 +17,13 @@ export interface DestinationConfig {
   code: string;
   name: string;
   alt_airports?: string[];
+  origins?: string[];
   alert_price_threshold?: number | null;
   trip_type?: string;
   min_stay_days?: number;
   max_stay_days?: number;
+  max_jumps?: number;
+  preferred_hubs?: string[];
 }
 
 export interface SmartRoutingConfig {
@@ -166,11 +169,54 @@ export interface RouteStats {
   cheapest_flight?: FlightRecord | null;
 }
 
+export interface BestStrategyBrief {
+  id?: string;
+  path_label: string;
+  hubs: string[];
+  jumps: number;
+  year_month: string;
+  month_name: string;
+  total_price: number;
+  baseline_price: number | null;
+  net_savings: number;
+  savings_pct: number;
+  is_cheaper_than_direct: boolean;
+  strategy_label?: string;
+}
+
+export interface Full18mGridCell {
+  year_month: string;
+  month_name: string;
+  direct_price: number | null;
+  direct_airline?: string | null;
+  direct_provider?: string | null;
+  direct_origin?: string | null;
+  direct_destination?: string | null;
+  direct_date?: string | null;
+  direct_return_date?: string | null;
+  direct_link?: string | null;
+  direct_samples?: number;
+  jump_price: number | null;
+  jump_path?: string | null;
+  jump_jumps?: number | null;
+  jump_destination?: string | null;
+  jump_savings: number;
+  jump_savings_pct: number;
+  jump_is_cheaper: boolean;
+  winner: "jump" | "direct" | "pending";
+}
+
 export interface DestinationOverviewItem {
   code: string;
   name: string;
   alt_airports?: string[];
+  origins?: string[];
   trip_type?: string;
+  min_stay_days?: number;
+  max_stay_days?: number;
+  alert_price_threshold?: number | null;
+  max_jumps?: number;
+  preferred_hubs?: string[];
   min_price: number | null;
   avg_price: number | null;
   median_price: number | null;
@@ -182,7 +228,9 @@ export interface DestinationOverviewItem {
   cheapest_flight?: FlightRecord | null;
   smart_score?: number | null;
   total_samples: number;
+  months_covered?: number;
   best_month?: MonthlyStat | null;
+  best_strategy?: BestStrategyBrief | null;
 }
 
 export type OverviewMap = Record<string, DestinationOverviewItem>;
@@ -239,10 +287,12 @@ export interface DestinationDetailResponse {
   origin: string;
   trip_type?: string;
   alert_price_threshold?: number | null;
+  route_config?: DestinationConfig;
   stats: RouteStats;
   decision?: RouteDecision | null;
   best_month?: MonthlyStat | null;
   monthly_stats: MonthlyStat[];
+  full_18m_grid?: Full18mGridCell[];
   flights: FlightRecord[];
   trends: {
     departure_date: string;
@@ -430,7 +480,9 @@ export interface SmartStrategiesResponse {
     best_path: string | null;
     best_month: string | null;
     months_covered: number;
+    months_with_jump?: number;
   };
+  full_18m_grid?: Full18mGridCell[];
   monthly_comparison: MonthlyJumpComparison[];
   strategies: SmartStrategyItem[];
 }

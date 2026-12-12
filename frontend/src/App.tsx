@@ -1,13 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Layers, MapPinned } from "lucide-react";
 import { AdvancedSearchView } from "@/components/AdvancedSearchView";
 import { ConfigDialog } from "@/components/ConfigDialog";
 import { CountryRankingView } from "@/components/CountryRankingView";
 import { DataValidationDialog } from "@/components/DataValidationDialog";
 import { DealsRadarView } from "@/components/DealsRadarView";
 import { DestinationDetailView } from "@/components/DestinationDetailView";
+import {
+  MonitoredRoutesManager,
+  type BatchAnalyzePayload,
+  type BulkDestinationPayload,
+} from "@/components/MonitoredRoutesManager";
 import { RouteSelectorBar } from "@/components/RouteSelectorBar";
 import { SidebarNav } from "@/components/SidebarNav";
-import { StrategiesView } from "@/components/StrategiesView";
+import { StrategiesView, type StrategyScanPayload } from "@/components/StrategiesView";
 import { TopContextBar } from "@/components/TopContextBar";
 import { getAirportMeta } from "@/lib/airports";
 import type {
@@ -95,6 +101,8 @@ export default function App() {
   });
 
   const [filters, setFilters] = useState<DynamicFiltersState>(DEFAULT_FILTERS);
+  const [destViewMode, setDestViewMode] = useState<"manager" | "detail">("manager");
+  const strategyDestFilterRef = useRef<string>("ALL");
   const [loadingTab, setLoadingTab] = useState(false);
   const [loadingAudit, setLoadingAudit] = useState(false);
   const [validationOpen, setValidationOpen] = useState(false);
@@ -154,12 +162,14 @@ export default function App() {
   }, []);
 
   const fetchWorkspaceData = useCallback(
-    async (ws: WorkspaceId, destCode: string, orig: OriginFilter) => {
+    async (ws: WorkspaceId, destCode: string, orig: OriginFilter, stratDestOverride?: string) => {
       if (ws === "search") return;
       setLoadingTab(true);
       try {
         if (ws === "strategies") {
-          const res = await fetch(`/api/strategies?origin=${orig}`);
+          const effStratDest = (stratDestOverride ?? strategyDestFilterRef.current ?? "ALL").toUpperCase();
+          const destQuery = effStratDest && effStratDest !== "ALL" ? `&destination=${encodeURIComponent(effStratDest)}` : "";
+          const res = await fetch(`/api/strategies?origin=${orig}${destQuery}&months_ahead=18`);
           if (res.ok) {
             const payload: SmartStrategiesResponse = await res.json();
             setStrategiesData(payload);
@@ -335,10 +345,13 @@ export default function App() {
               : st.current_task || "Análise de Estratégias & Jumps concluída!",
             st.error ? "error" : "success"
           );
-          fetch(`/api/strategies?origin=${originFilter}`)
+          const effStratDest = strategyDestFilterRef.current || "ALL";
+          const destQuery = effStratDest !== "ALL" ? `&destination=${encodeURIComponent(effStratDest)}` : "";
+          fetch(`/api/strategies?origin=${originFilter}${destQuery}&months_ahead=18`)
             .then((r) => (r.ok ? r.json() : null))
             .then((d: SmartStrategiesResponse | null) => d && setStrategiesData(d))
             .catch(() => {});
+          fetchOverviewAndConfig(originFilter);
           if (workspace === "destinations") {
             fetchWorkspaceData("destinations", activeDestCode, originFilter);
           }
@@ -348,10 +361,22 @@ export default function App() {
       }
     }, 1500);
     return () => clearInterval(timer);
-  }, [strategiesStatus?.is_running, originFilter, workspace, activeDestCode, fetchWorkspaceData, pushToast]);
+  }, [strategiesStatus?.is_running, originFilter, workspace, activeDestCode, fetchWorkspaceData, fetchOverviewAndConfig, pushToast]);
+
+  const handleStrategyDestFilterChange = useCallback(
+    (destCode: string) => {
+      const normalized = (destCode || "ALL").trim().toUpperCase();
+      strategyDestFilterRef.current = normalized;
+      fetchWorkspaceData("strategies", activeDestCode, originFilter, normalized);
+    },
+    [activeDestCode, originFilter, fetchWorkspaceData]
+  );
 
   const handleSelectWorkspace = (ws: WorkspaceId) => {
     setWorkspace(ws);
+    if (ws === "destinations") {
+      setDestViewMode("manager");
+    }
     setFilters((prev) => ({ ...prev, selectedMonth: null }));
     try {
       localStorage.setItem("flydeal_workspace", ws);
@@ -364,6 +389,7 @@ export default function App() {
     const normalized = code.trim().toUpperCase();
     setActiveDestCode(normalized);
     setWorkspace("destinations");
+    setDestViewMode("detail");
     setFilters((prev) => ({ ...prev, selectedMonth: null }));
     try {
       localStorage.setItem("flydeal_active_tab", normalized);
@@ -604,15 +630,7 @@ export default function App() {
     }
   };
 
-  const handleScanStrategies = async (opts: {
-    origin?: string;
-    destinations?: string[];
-    max_jumps: number;
-    transfer_buffer_days: number;
-    preferred_hubs: string[];
-    fetch_live: boolean;
-    save_preferences?: boolean;
-  }) => {
+  const handleScanStrategies = async (opts: StrategyScanPayload) => {
     try {
       const res = await fetch("/api/strategies/scan", {
         method: "POST",
@@ -633,18 +651,97 @@ export default function App() {
         const stRes = await fetch("/api/strategies/status");
         if (stRes.ok) setStrategiesStatus(await stRes.json());
       } else {
-        const stratRes = await fetch(`/api/strategies?origin=${originFilter}&max_jumps=${opts.max_jumps}`);
+        const effDest = strategyDestFilterRef.current || "ALL";
+        const destQuery = effDest !== "ALL" ? `&destination=${encodeURIComponent(effDest)}` : "";
+        const horizon = opts.months_ahead || 18;
+        const stratRes = await fetch(`/api/strategies?origin=${originFilter}${destQuery}&max_jumps=${opts.max_jumps}&months_ahead=${horizon}`);
         if (stratRes.ok) {
           const payload: SmartStrategiesResponse = await stratRes.json();
           setStrategiesData(payload);
           if (payload.status) setStrategiesStatus(payload.status);
         }
+        fetchOverviewAndConfig(originFilter);
         if (workspace === "destinations") {
           fetchWorkspaceData("destinations", activeDestCode, originFilter);
         }
       }
     } catch {
       pushToast("Erro de conexão ao analisar estratégias.", "error");
+    }
+  };
+
+  const handleBulkManageDestinations = async (payload: BulkDestinationPayload) => {
+    try {
+      const res = await fetch("/api/destinations/bulk-manage", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        pushToast(data.detail || "Erro ao atualizar rotas monitoradas.", "error");
+        return;
+      }
+      pushToast(data.message || "Rotas atualizadas com sucesso!", data.status === "noop" ? "warning" : "success");
+      await fetchOverviewAndConfig(originFilter);
+
+      if (payload.action === "remove" && payload.codes?.some((c) => c.toUpperCase() === activeDestCode)) {
+        const nextRemaining = (config?.search?.destinations || []).find(
+          (d) => !payload.codes?.some((c) => c.toUpperCase() === d.code.toUpperCase())
+        );
+        if (nextRemaining) {
+          setActiveDestCode(nextRemaining.code.toUpperCase());
+        }
+      } else if (workspace === "destinations" && destViewMode === "detail") {
+        fetchWorkspaceData("destinations", activeDestCode, originFilter);
+      }
+
+      if (data.analysis_started) {
+        if (payload.action === "add_many") {
+          prevRecRunningRef.current = true;
+          const stRes = await fetch("/api/recommendation-scan/status");
+          if (stRes.ok) setRecStatus(await stRes.json());
+        } else {
+          prevStratRunningRef.current = true;
+          setTimeout(async () => {
+            const stRes = await fetch("/api/strategies/status");
+            if (stRes.ok) setStrategiesStatus(await stRes.json());
+          }, 350);
+        }
+      }
+    } catch {
+      pushToast("Erro de conexão ao gerenciar rotas monitoradas.", "error");
+    }
+  };
+
+  const handleAnalyzeRoutesBatch = async (payload: BatchAnalyzePayload) => {
+    try {
+      const res = await fetch("/api/routes/analyze-batch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        pushToast(data.detail || "Erro ao iniciar análise em lote.", "error");
+        return;
+      }
+      pushToast(data.message || "Análise automática em lote iniciada!", "success");
+      if (payload.include_direct_18m) {
+        prevRecRunningRef.current = true;
+        setTimeout(async () => {
+          const stRes = await fetch("/api/recommendation-scan/status");
+          if (stRes.ok) setRecStatus(await stRes.json());
+        }, 300);
+      } else if (payload.include_jumps) {
+        prevStratRunningRef.current = true;
+        setTimeout(async () => {
+          const stRes = await fetch("/api/strategies/status");
+          if (stRes.ok) setStrategiesStatus(await stRes.json());
+        }, 300);
+      }
+    } catch {
+      pushToast("Erro de conexão ao iniciar análise de rotas.", "error");
     }
   };
 
@@ -771,6 +868,7 @@ export default function App() {
           {workspace === "strategies" && (
             <StrategiesView
               config={config}
+              overview={overview}
               data={strategiesData}
               status={strategiesStatus}
               loading={loadingTab}
@@ -778,6 +876,7 @@ export default function App() {
               onScanStrategies={handleScanStrategies}
               onStopStrategies={handleStopStrategies}
               onSelectCity={resolveTabForAirport}
+              onFilterDestinationChange={handleStrategyDestFilterChange}
             />
           )}
 
@@ -805,40 +904,97 @@ export default function App() {
           )}
 
           {workspace === "destinations" && (
-            <>
-              <RouteSelectorBar
-                config={config}
-                overview={overview}
-                originFilter={originFilter}
-                activeTab={activeDestCode}
-                isBusy={Boolean(scanStatus?.is_running || recStatus?.is_running)}
-                onOriginChange={handleOriginChange}
-                onSelectDestination={handleRouteSelectorDestination}
-                onSwapRoute={handleSwapRoute}
-                onManageOrigin={handleManageOrigin}
-                onScanSingleRoute={handleScanSingleRoute}
-              />
-              <DestinationDetailView
-                data={destDetail}
-                loading={loadingTab}
-                filters={filters}
-                onFiltersChange={setFilters}
-                onTriggerRecScan={handleTriggerRecScan}
-                strategiesBusy={Boolean(strategiesStatus?.is_running)}
-                onOpenStrategies={() => handleSelectWorkspace("strategies")}
-                onScanDestStrategies={(destCode) =>
-                  handleScanStrategies({
-                    origin: originFilter,
-                    destinations: [destCode],
-                    max_jumps: config?.search?.smart_routing?.max_jumps ?? 1,
-                    transfer_buffer_days: config?.search?.smart_routing?.transfer_buffer_days ?? 1,
-                    preferred_hubs: config?.search?.smart_routing?.preferred_hubs ?? [],
-                    fetch_live: true,
-                    save_preferences: false,
-                  })
-                }
-              />
-            </>
+            <div className="space-y-4">
+              {/* Sub-navegação limpa entre Gestor de Múltiplas Rotas e Detalhe 18M da Rota */}
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/80 bg-card/80 p-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setDestViewMode("manager")}
+                    className={cn(
+                      "flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-bold transition-all",
+                      destViewMode === "manager"
+                        ? "bg-primary text-primary-foreground shadow-sm"
+                        : "text-muted-foreground hover:bg-secondary/70 hover:text-foreground"
+                    )}
+                  >
+                    <Layers className="h-3.5 w-3.5" />
+                    Gerenciar Múltiplas Rotas ({config?.search?.destinations?.length || 0})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDestViewMode("detail")}
+                    className={cn(
+                      "flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-bold transition-all",
+                      destViewMode === "detail"
+                        ? "bg-primary text-primary-foreground shadow-sm"
+                        : "text-muted-foreground hover:bg-secondary/70 hover:text-foreground"
+                    )}
+                  >
+                    <MapPinned className="h-3.5 w-3.5" />
+                    Detalhe 18M: {activeDestCode}
+                  </button>
+                </div>
+                <span className="hidden px-2 text-[11px] text-muted-foreground sm:inline">
+                  Adicione várias rotas com análise automática de melhor Jump ou edite cada destino individualmente.
+                </span>
+              </div>
+
+              {destViewMode === "manager" ? (
+                <MonitoredRoutesManager
+                  config={config}
+                  overview={overview}
+                  isBusy={Boolean(scanStatus?.is_running || recStatus?.is_running || strategiesStatus?.is_running)}
+                  onBulkManage={handleBulkManageDestinations}
+                  onAnalyzeBatch={handleAnalyzeRoutesBatch}
+                  onOpenDetail={(code) => handleSelectDestinationCode(code)}
+                />
+              ) : (
+                <>
+                  <RouteSelectorBar
+                    config={config}
+                    overview={overview}
+                    originFilter={originFilter}
+                    activeTab={activeDestCode}
+                    isBusy={Boolean(scanStatus?.is_running || recStatus?.is_running)}
+                    onOriginChange={handleOriginChange}
+                    onSelectDestination={handleRouteSelectorDestination}
+                    onSwapRoute={handleSwapRoute}
+                    onManageOrigin={handleManageOrigin}
+                    onScanSingleRoute={handleScanSingleRoute}
+                  />
+                  <DestinationDetailView
+                    data={destDetail}
+                    loading={loadingTab}
+                    filters={filters}
+                    onFiltersChange={setFilters}
+                    onTriggerRecScan={handleTriggerRecScan}
+                    strategiesBusy={Boolean(strategiesStatus?.is_running)}
+                    onOpenStrategies={() => handleSelectWorkspace("strategies")}
+                    onUpdateRouteConfig={(updated, reanalyze) =>
+                      handleBulkManageDestinations({
+                        action: "update",
+                        destinations: [updated],
+                        auto_analyze: Boolean(reanalyze),
+                        months_ahead: 18,
+                      })
+                    }
+                    onScanDestStrategies={(destCode, maxJumpsOverride) =>
+                      handleScanStrategies({
+                        origin: originFilter,
+                        destinations: [destCode],
+                        max_jumps: maxJumpsOverride ?? config?.search?.smart_routing?.max_jumps ?? 1,
+                        transfer_buffer_days: config?.search?.smart_routing?.transfer_buffer_days ?? 1,
+                        preferred_hubs: config?.search?.smart_routing?.preferred_hubs ?? [],
+                        months_ahead: 18,
+                        fetch_live: true,
+                        save_preferences: false,
+                      })
+                    }
+                  />
+                </>
+              )}
+            </div>
           )}
         </main>
       </div>

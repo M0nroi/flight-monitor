@@ -36,7 +36,7 @@ DEFAULT_SMART_ROUTING_CONFIG: dict[str, Any] = {
     "min_savings_pct": 5.0,
     "transfer_buffer_days": 1,  # Folga padrão de 1 dia (24h seguro) entre bilhetes separados
     "max_hubs_per_hop": 4,
-    "max_months_live": 6,
+    "max_months_live": 12,  # Cobre por padrão os 12 meses publicáveis (configurável até 18 meses completos)
     "preferred_hubs": [],
     "include_ground_tips": True,
     "include_positioning": True,
@@ -199,7 +199,7 @@ def normalize_smart_routing_config(raw: dict[str, Any] | None) -> dict[str, Any]
     merged["min_savings_pct"] = max(0.0, float(merged.get("min_savings_pct", 5.0) or 0.0))
     merged["transfer_buffer_days"] = max(0, min(4, int(merged.get("transfer_buffer_days", 1) if merged.get("transfer_buffer_days") is not None else 1)))
     merged["max_hubs_per_hop"] = max(2, min(8, int(merged.get("max_hubs_per_hop", 4) or 4)))
-    merged["max_months_live"] = max(1, min(18, int(merged.get("max_months_live", 6) or 6)))
+    merged["max_months_live"] = max(1, min(18, int(merged.get("max_months_live", 12) or 12)))
     merged["include_ground_tips"] = bool(merged.get("include_ground_tips", True))
     merged["include_positioning"] = bool(merged.get("include_positioning", True))
 
@@ -250,6 +250,18 @@ def get_region(code: str) -> str:
 
 def get_ground_tip(orig: str, dest: str) -> dict[str, Any] | None:
     return GROUND_TIPS.get(frozenset({orig.upper(), dest.upper()}))
+
+
+def generate_18_month_keys(months_ahead: int = 18) -> list[str]:
+    """Retorna exatamente `months_ahead` chaves YYYY-MM consecutivas a partir do mês atual."""
+    today = datetime.now()
+    out: list[str] = []
+    for offset in range(max(1, min(18, months_ahead))):
+        m = today.month + offset
+        y = today.year + (m - 1) // 12
+        m = ((m - 1) % 12) + 1
+        out.append(f"{y:04d}-{m:02d}")
+    return out
 
 
 def format_month_name(ym: str) -> str:
@@ -1248,10 +1260,11 @@ class SmartRoutingEngine:
         monthly_cache: dict[tuple[Any, ...], dict[str, Any]] | None = None,
         existing_routes: set[str] | None = None,
         need_gap_ranking: bool = True,
+        months_ahead: int = 18,
     ) -> list[dict[str, Any]]:
         """
-        Analisa todos os meses disponíveis nos próximos 18 meses para um destino configurado
-        e pontua cada mês pelo potencial matemático de economia via Hub/Jump antes de gastar rede!
+        Constrói a grade COMPLETA dos próximos N meses (padrão 18 meses), mesclando dados reais do banco
+        com janelas amostrais para todos os meses ainda descobertos (corrige o bug de trazer apenas 4 meses!).
         """
         orig = origin.upper()
         dst = (dest_item.get("code") or "").upper()
@@ -1267,16 +1280,27 @@ class SmartRoutingEngine:
         monthly = self._get_cached_monthly_stats(
             orig, dst, trip_type, adults, children, airports, m_cache, existing_routes=existing_routes
         )
-        months = list(monthly.get("months") or [])
+        db_months_by_ym = {
+            m["year_month"]: m
+            for m in (monthly.get("months") or [])
+            if m.get("year_month")
+        }
 
-        # Se ainda não há meses no SQLite para esse destino, gera janelas amostrais dos próximos 18 meses
-        if not months:
-            sample_dates = generate_monthly_sample_dates(months_ahead=18, samples_per_month=1)
-            for d_str in sample_dates:
+        # Sempre garante todos os meses do horizonte solicitado (padrão 18 meses!)
+        horizon = max(1, min(18, int(months_ahead or 18)))
+        sample_dates = generate_monthly_sample_dates(months_ahead=horizon, samples_per_month=1)
+        sample_by_ym = {d[:7]: d for d in sample_dates}
+
+        months: list[dict[str, Any]] = []
+        for ym in generate_18_month_keys(horizon):
+            if ym in db_months_by_ym:
+                months.append(db_months_by_ym[ym])
+            elif ym in sample_by_ym:
+                d_str = sample_by_ym[ym]
                 ret_str = format_iso_date(parse_date(d_str) + timedelta(days=mid_stay)) if trip_type == "round-trip" else None
                 months.append({
-                    "year_month": d_str[:7],
-                    "month_name": format_month_name(d_str[:7]),
+                    "year_month": ym,
+                    "month_name": format_month_name(ym),
                     "min_price": None,
                     "cheapest_date": d_str,
                     "cheapest_return_date": ret_str,
@@ -1379,13 +1403,20 @@ class SmartRoutingEngine:
         fetch_live: bool = False,
         progress_callback: Any = None,
         external_cancel_event: threading.Event | None = None,
+        months_ahead: int = 18,
+        search_overrides: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """
         Executa a análise inteligente de Estratégias & Jumps (1..N saltos, padrão 1)
-        para os destinos configurados ao longo dos próximos 18 meses, persistindo os
-        resultados no SQLite (`smart_jump_strategies`).
+        para os destinos configurados ao longo dos próximos N meses (padrão 18 meses),
+        respeitando personalizações individuais de cada rota e persistindo no SQLite/Turso.
         """
-        search_cfg = cfg.get("search", {})
+        search_cfg = dict(cfg.get("search", {}))
+        if isinstance(search_overrides, dict):
+            for k, v in search_overrides.items():
+                if v is not None:
+                    search_cfg[k] = v
+
         sr_cfg = normalize_smart_routing_config(search_cfg.get("smart_routing"))
         if max_jumps_override is not None:
             sr_cfg["max_jumps"] = max(1, min(3, int(max_jumps_override)))
@@ -1395,17 +1426,18 @@ class SmartRoutingEngine:
             sr_cfg["preferred_hubs"] = [
                 c.strip().upper() for c in preferred_hubs_override if c and IATA_RE.match(c.strip().upper())
             ]
+        horizon_months = max(1, min(18, int(months_ahead or 18)))
 
         all_dest_items = list(search_cfg.get("destinations") or [])
         configured_codes = [str(d.get("code", "")).upper() for d in all_dest_items if d.get("code")]
 
         if destinations_override:
-            wanted = {c.strip().upper() for c in destinations_override if c and c.strip()}
-            target_dests = [d for d in all_dest_items if str(d.get("code", "")).upper() in wanted]
-            # Se pediu algum código que não estava em destinations, cria item sintético
+            wanted = [c.strip().upper() for c in destinations_override if c and IATA_RE.match(c.strip().upper())]
+            wanted_set = set(wanted)
+            target_dests = [d for d in all_dest_items if str(d.get("code", "")).upper() in wanted_set]
             present = {str(d.get("code", "")).upper() for d in target_dests}
             for code in wanted:
-                if code not in present and IATA_RE.match(code):
+                if code not in present:
                     target_dests.append({
                         "code": code,
                         "name": code,
@@ -1416,7 +1448,7 @@ class SmartRoutingEngine:
         else:
             target_dests = all_dest_items
 
-        origins = [
+        default_origins = [
             o.strip().upper()
             for o in (origins_override or search_cfg.get("origins") or [search_cfg.get("origin", "GRU")])
             if o and o.strip() and o.strip().upper() != "ALL"
@@ -1433,9 +1465,9 @@ class SmartRoutingEngine:
                 "is_running": True,
                 "mode": "live_18m" if fetch_live else "db_18m",
                 "max_jumps": sr_cfg["max_jumps"],
-                "current_task": "Mapeando janelas de 18 meses nos destinos configurados...",
+                "current_task": f"Mapeando grade de {horizon_months} meses nos destinos selecionados...",
                 "completed": 0,
-                "total": max(1, len(origins) * len(target_dests)),
+                "total": max(1, len(default_origins) * len(target_dests)),
                 "progress": 0.02,
                 "strategies_found": 0,
                 "cheaper_count": 0,
@@ -1449,9 +1481,22 @@ class SmartRoutingEngine:
         existing_routes = self._get_existing_routes()
 
         try:
-            pairs = [(o, d) for o in origins for d in target_dests if o != str(d.get("code", "")).upper()]
+            # Permite que cada rota monitorada tenha origens individuais se não houver override explícito
+            pairs: list[tuple[str, dict[str, Any]]] = []
+            for d in target_dests:
+                d_code = str(d.get("code", "")).upper()
+                route_origs = (
+                    default_origins
+                    if origins_override
+                    else ([o.strip().upper() for o in (d.get("origins") or []) if o and o.strip()] or default_origins)
+                )
+                for o in route_origs:
+                    if o != d_code:
+                        pairs.append((o, d))
+
             total_pairs = max(1, len(pairs))
-            max_months_live = int(sr_cfg.get("max_months_live", 6))
+            # No modo live respeita o horizonte solicitado pelo usuário (até 18 meses!)
+            max_months_live = min(horizon_months, max(int(sr_cfg.get("max_months_live", 12)), horizon_months if len(pairs) <= 3 else 12))
 
             for pair_idx, (orig, dest_item) in enumerate(pairs, start=1):
                 if cancel_ev.is_set():
@@ -1460,10 +1505,19 @@ class SmartRoutingEngine:
                 dst_code = str(dest_item.get("code", "")).upper()
                 dst_name = dest_item.get("name", dst_code)
 
+                # Aplica overrides individuais da rota (ex.: max_jumps e preferred_hubs configurados para aquela rota!)
+                route_sr_cfg = dict(sr_cfg)
+                if max_jumps_override is None and dest_item.get("max_jumps"):
+                    route_sr_cfg["max_jumps"] = max(1, min(3, int(dest_item["max_jumps"])))
+                if preferred_hubs_override is None and dest_item.get("preferred_hubs"):
+                    route_sr_cfg["preferred_hubs"] = [
+                        c.strip().upper() for c in dest_item["preferred_hubs"] if c and IATA_RE.match(c.strip().upper())
+                    ]
+
                 # Otimização instantânea no modo banco: BFS no grafo de rotas existentes (<0.1ms)
                 if not fetch_live:
                     dst_airports = expand_destination_airports(dst_code, dest_item.get("alt_airports"))
-                    if not self._has_db_jump_path(orig, dst_airports, existing_routes, sr_cfg["max_jumps"]):
+                    if not self._has_db_jump_path(orig, dst_airports, existing_routes, route_sr_cfg["max_jumps"]):
                         with self._lock:
                             if run_id == self._run_seq:
                                 self.state["completed"] = pair_idx
@@ -1471,31 +1525,38 @@ class SmartRoutingEngine:
                         continue
 
                 windows = self._rank_promising_months_18m(
-                    orig, dest_item, configured_codes, search_cfg, sr_cfg,
+                    orig, dest_item, configured_codes, search_cfg, route_sr_cfg,
                     monthly_cache=monthly_cache,
                     existing_routes=existing_routes,
                     need_gap_ranking=fetch_live,
+                    months_ahead=horizon_months,
                 )
                 if not windows:
                     continue
 
-                # No modo banco instantâneo analisa todos os meses (até 18); no modo live prioriza meses com maior gap!
                 if fetch_live:
-                    # Seleciona top meses por gap de economia + mês mais barato direto + cobertura temporal
-                    by_gap = sorted(windows, key=lambda w: (-float(w["potential_gap"]), float(w["direct_min"] or 999999.0)))
+                    # Seleciona meses distribuídos ao longo de todo o horizonte (priorizando maior gap + cobertura mensal!)
+                    by_priority = sorted(
+                        windows,
+                        key=lambda w: (
+                            0 if w["direct_min"] is not None else 1,
+                            -float(w["potential_gap"]),
+                            w["year_month"],
+                        ),
+                    )
                     selected_w: list[dict[str, Any]] = []
                     seen_ym: set[str] = set()
-                    for w in by_gap[:max_months_live]:
+                    for w in by_priority[:max_months_live]:
                         selected_w.append(w)
                         seen_ym.add(w["year_month"])
-                    # Também analisa os demais meses apenas no banco local (grátis!)
+                    selected_w.sort(key=lambda w: w["year_month"])
                     db_only_w = [w for w in windows if w["year_month"] not in seen_ym]
                     run_plan = [(w, True) for w in selected_w] + [(w, False) for w in db_only_w]
                 else:
                     run_plan = [(w, False) for w in windows]
 
-                # Orçamento controlado de consultas ao vivo por destino para evitar bloqueio/lentidão
-                dest_live_budget = [max(8, max_months_live * sr_cfg["max_hubs_per_hop"] * sr_cfg["max_jumps"])] if fetch_live else [0]
+                # Orçamento inteligente escalado ao horizonte escolhido (cobre 12–18 meses sem travar)
+                dest_live_budget = [max(14, max_months_live * min(3, route_sr_cfg["max_hubs_per_hop"]) * route_sr_cfg["max_jumps"])] if fetch_live else [0]
                 dest_strategies: list[dict[str, Any]] = []
 
                 for w_idx, (win, allow_live_win) in enumerate(run_plan, start=1):
@@ -1510,10 +1571,29 @@ class SmartRoutingEngine:
                             self.state["progress"] = min(0.98, frac)
                             self.state["current_task"] = (
                                 f"{orig} ➔ {dst_code} ({dst_name}) · {format_month_name(win['year_month'])} "
-                                f"[até {sr_cfg['max_jumps']} salto(s)]"
+                                f"[{w_idx}/{len(run_plan)} · até {route_sr_cfg['max_jumps']} salto(s)]"
                             )
                     if progress_callback:
                         progress_callback(pair_idx - 1, total_pairs)
+
+                    # Se fetch_live e esse mês da grade 18M ainda não tem voo direto de referência, busca 1 referência direta!
+                    baseline_f = win["baseline_flight"]
+                    if baseline_f is None and allow_live_win and dest_live_budget[0] > 1:
+                        baseline_f = self._get_best_leg(
+                            origin=orig,
+                            dest=dst_code,
+                            trip_type=win["trip_type"],
+                            search_cfg=search_cfg,
+                            leg_cache=leg_cache,
+                            live_budget=dest_live_budget,
+                            fetch_live=True,
+                            target_ym=win["year_month"],
+                            target_dep_date=win["dep_date"],
+                            target_ret_date=win["ret_date"],
+                            date_window_days=5,
+                            cancel_ev=cancel_ev,
+                            existing_routes=existing_routes,
+                        )
 
                     found = self.discover_strategies_for_window(
                         origin=orig,
@@ -1522,9 +1602,9 @@ class SmartRoutingEngine:
                         ret_date=win["ret_date"],
                         trip_type=win["trip_type"],
                         search_cfg=search_cfg,
-                        sr_cfg=sr_cfg,
+                        sr_cfg=route_sr_cfg,
                         configured_dests=configured_codes,
-                        baseline_flight=win["baseline_flight"],
+                        baseline_flight=baseline_f,
                         leg_cache=leg_cache,
                         live_budget=dest_live_budget if allow_live_win else [0],
                         fetch_live=allow_live_win,

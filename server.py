@@ -26,7 +26,12 @@ from history import HistoryEngine
 from notifiers import TelegramNotifier, WhatsAppNotifier
 from providers import GoogleFlightsProvider, KiwiProvider
 from scanner import FlightScanner
-from smart_routing import SmartRoutingEngine, normalize_smart_routing_config
+from smart_routing import (
+    SmartRoutingEngine,
+    format_month_name,
+    generate_18_month_keys,
+    normalize_smart_routing_config,
+)
 from validators import (
     METROPOLITAN_AIRPORTS,
     audit_payload_batch,
@@ -373,7 +378,7 @@ def healthcheck():
     """Healthcheck leve para deploy cloud (Render / HF Spaces) e Keep-Alive."""
     return {
         "status": "ok",
-        "version": "2.2-cloud-fast",
+        "version": "2.3-pro-18m-routes",
         "service": "flydeal-intelligence",
         "storage": "turso-cloud" if getattr(history_engine, "use_turso", False) else "sqlite-local",
         "low_memory_mode": IS_LOW_MEMORY_CLOUD,
@@ -581,9 +586,98 @@ def get_deals(origin: str | None = None):
     return deals
 
 
+def _build_18m_comparison_grid(
+    monthly_stats: list[dict[str, Any]],
+    strategies: list[dict[str, Any]],
+    months_ahead: int = 18,
+) -> list[dict[str, Any]]:
+    """
+    Constrói a grade completa dos próximos N meses (padrão 18 meses) comparando lado a lado:
+    Voo Normal (Direto) vs Melhor Estratégia Jump em cada mês.
+    """
+    direct_by_ym: dict[str, dict[str, Any]] = {}
+    for m in monthly_stats or []:
+        ym = m.get("year_month")
+        if not ym or m.get("min_price") is None:
+            continue
+        cur = direct_by_ym.get(ym)
+        if cur is None or float(m["min_price"]) < float(cur["min_price"]):
+            direct_by_ym[ym] = m
+
+    jump_by_ym: dict[str, dict[str, Any]] = {}
+    for s in strategies or []:
+        ym = s.get("year_month")
+        if not ym:
+            continue
+        cur = jump_by_ym.get(ym)
+        s_sav = float(s.get("net_savings_brl") if s.get("net_savings_brl") is not None else (s.get("net_savings") or 0.0))
+        s_tot = float(s.get("total_price_brl") or s.get("total_price") or 999999.0)
+        if cur is None:
+            jump_by_ym[ym] = s
+        else:
+            c_sav = float(cur.get("net_savings_brl") if cur.get("net_savings_brl") is not None else (cur.get("net_savings") or 0.0))
+            c_tot = float(cur.get("total_price_brl") or cur.get("total_price") or 999999.0)
+            if (s.get("is_cheaper_than_direct") and not cur.get("is_cheaper_than_direct")) or (
+                s_sav > c_sav or (s_sav == c_sav and s_tot < c_tot)
+            ):
+                jump_by_ym[ym] = s
+
+    grid: list[dict[str, Any]] = []
+    for ym in generate_18_month_keys(months_ahead):
+        dm = direct_by_ym.get(ym)
+        jm = jump_by_ym.get(ym)
+
+        direct_price = round(float(dm["min_price"]), 2) if (dm and dm.get("min_price") is not None) else None
+        if direct_price is None and jm and (jm.get("baseline_price_brl") or jm.get("baseline_price")):
+            direct_price = round(float(jm.get("baseline_price_brl") or jm.get("baseline_price")), 2)
+
+        jump_price = round(float(jm.get("total_price_brl") or jm.get("total_price")), 2) if jm else None
+        jump_savings = (
+            round(direct_price - jump_price, 2)
+            if (direct_price is not None and jump_price is not None)
+            else (round(float(jm.get("net_savings_brl") or jm.get("net_savings") or 0.0), 2) if jm else 0.0)
+        )
+        jump_savings_pct = (
+            round((jump_savings / direct_price) * 100.0, 1)
+            if (direct_price and direct_price > 0 and jump_price is not None)
+            else (float(jm.get("savings_pct") or 0.0) if jm else 0.0)
+        )
+        jump_cheaper = bool(jump_price is not None and (direct_price is None or jump_price < direct_price))
+
+        if jump_price is not None and jump_cheaper:
+            winner = "jump"
+        elif direct_price is not None:
+            winner = "direct"
+        else:
+            winner = "pending"
+
+        grid.append({
+            "year_month": ym,
+            "month_name": format_month_name(ym),
+            "direct_price": direct_price,
+            "direct_airline": (dm.get("cheapest_airline") if dm else None) or ((jm.get("baseline_flight") or {}).get("airlines") if jm else None),
+            "direct_provider": (dm.get("cheapest_provider") if dm else None) or ((jm.get("baseline_flight") or {}).get("provider") if jm else None),
+            "direct_origin": (dm.get("origin") if dm else None) or (jm.get("origin") if jm else None),
+            "direct_destination": (dm.get("destination") if dm else None) or (jm.get("destination") if jm else None),
+            "direct_date": (dm.get("cheapest_date") if dm else None) or ((jm.get("baseline_flight") or {}).get("departure_date") if jm else None),
+            "direct_return_date": (dm.get("cheapest_return_date") if dm else None) or ((jm.get("baseline_flight") or {}).get("return_date") if jm else None),
+            "direct_link": (dm.get("provider_link") or dm.get("google_link")) if dm else None,
+            "direct_samples": int(dm.get("total_samples") or 0) if dm else 0,
+            "jump_price": jump_price,
+            "jump_path": jm.get("path_label") if jm else None,
+            "jump_jumps": int(jm.get("jumps") or 1) if jm else None,
+            "jump_destination": jm.get("destination") if jm else None,
+            "jump_savings": jump_savings,
+            "jump_savings_pct": jump_savings_pct,
+            "jump_is_cheaper": jump_cheaper,
+            "winner": winner,
+        })
+    return grid
+
+
 @app.get("/api/overview")
 def get_overview(origin: str | None = None):
-    """Retorna visão geral de todos os destinos com mediana, termômetro de decisão e melhor voo validado."""
+    """Retorna visão geral de todos os destinos com mediana, termômetro, cobertura 18M e melhor Jump."""
     cfg = load_config()
     kiwi_provider.api_key = cfg.get("providers", {}).get("kiwi_api_key", "").strip()
     search_cfg = cfg.get("search", {})
@@ -592,6 +686,7 @@ def get_overview(origin: str | None = None):
     configured_origins = _get_configured_origins(search_cfg)
     adults = search_cfg.get("adults", 1)
     children = search_cfg.get("children", 0)
+    sr_cfg = normalize_smart_routing_config(search_cfg.get("smart_routing"))
 
     bulk_turso = (
         history_engine.get_bulk_destinations_summary(
@@ -601,12 +696,39 @@ def get_overview(origin: str | None = None):
         else None
     )
 
+    # 1 única query para mapear a melhor estratégia/jump de cada destino monitorado
+    all_strats = history_engine.get_smart_strategies(
+        origin=eff_origin,
+        allowed_origins=configured_origins,
+        max_jumps=3,
+        adults=adults,
+        children=children,
+        limit=250,
+    )
+    best_strat_by_dest: dict[str, dict[str, Any]] = {}
+    for st in all_strats:
+        dcode = (st.get("destination") or "").upper()
+        if not dcode:
+            continue
+        cur = best_strat_by_dest.get(dcode)
+        st_sav = float(st.get("net_savings_brl") if st.get("net_savings_brl") is not None else (st.get("net_savings") or 0.0))
+        st_tot = float(st.get("total_price_brl") or st.get("total_price") or 999999.0)
+        if cur is None:
+            best_strat_by_dest[dcode] = st
+        else:
+            c_sav = float(cur.get("net_savings_brl") if cur.get("net_savings_brl") is not None else (cur.get("net_savings") or 0.0))
+            c_tot = float(cur.get("total_price_brl") or cur.get("total_price") or 999999.0)
+            if (st.get("is_cheaper_than_direct") and not cur.get("is_cheaper_than_direct")) or (
+                st_sav > c_sav or (st_sav == c_sav and st_tot < c_tot)
+            ):
+                best_strat_by_dest[dcode] = st
+
     overview = {}
     for d in destinations:
         code = d.get("code", "").upper()
         alt_airports = d.get("alt_airports")
         airports = expand_destination_airports(code, alt_airports)
-        trip_type = d.get("trip_type")
+        trip_type = d.get("trip_type") or search_cfg.get("default_trip_type", "round-trip")
         alert_price = d.get("alert_price_threshold")
 
         if bulk_turso is not None and code in bulk_turso:
@@ -639,11 +761,37 @@ def get_overview(origin: str | None = None):
             m["destination"] = m.get("destination") or code
             validate_and_enrich_flight(m, search_cfg, fallback_dest=code)
 
+        bs = best_strat_by_dest.get(code)
+        best_strategy_summary = (
+            {
+                "id": bs.get("id"),
+                "path_label": bs.get("path_label"),
+                "hubs": bs.get("hubs") or [],
+                "jumps": int(bs.get("jumps") or 1),
+                "year_month": bs.get("year_month"),
+                "month_name": bs.get("month_name"),
+                "total_price": bs.get("total_price"),
+                "baseline_price": bs.get("baseline_price"),
+                "net_savings": bs.get("net_savings"),
+                "savings_pct": bs.get("savings_pct"),
+                "is_cheaper_than_direct": bool(bs.get("is_cheaper_than_direct")),
+                "strategy_label": bs.get("strategy_label"),
+            }
+            if bs
+            else None
+        )
+
         overview[code] = {
             "code": code,
             "name": d.get("name", code),
             "alt_airports": alt_airports or airports[1:],
+            "origins": d.get("origins") or configured_origins,
             "trip_type": trip_type,
+            "min_stay_days": d.get("min_stay_days", search_cfg.get("default_min_stay_days", 7)),
+            "max_stay_days": d.get("max_stay_days", search_cfg.get("default_max_stay_days", 12)),
+            "alert_price_threshold": alert_price,
+            "max_jumps": d.get("max_jumps", sr_cfg["max_jumps"]),
+            "preferred_hubs": d.get("preferred_hubs") or [],
             "min_price": stats.get("min_price"),
             "avg_price": stats.get("avg_price"),
             "median_price": stats.get("median_price"),
@@ -655,7 +803,9 @@ def get_overview(origin: str | None = None):
             "cheapest_flight": cf,
             "smart_score": cf.get("smart_score") if cf else None,
             "total_samples": stats.get("total_samples", 0),
+            "months_covered": len(monthly.get("months", [])),
             "best_month": monthly.get("best_month"),
+            "best_strategy": best_strategy_summary,
         }
     return overview
 
@@ -937,15 +1087,17 @@ def get_destination_flights(dest_code: str, origin: str | None = None):
     validation_report = audit_payload_batch(rankings, search_cfg)
 
     sr_cfg = normalize_smart_routing_config(search_cfg.get("smart_routing"))
+    eff_dest_max_jumps = int(dest_item.get("max_jumps")) if (dest_item and dest_item.get("max_jumps")) else sr_cfg["max_jumps"]
     dest_strategies = history_engine.get_smart_strategies(
         origin=eff_origin,
         destination=dest_code,
         allowed_origins=configured_origins,
-        max_jumps=sr_cfg["max_jumps"],
+        max_jumps=max(eff_dest_max_jumps, sr_cfg["max_jumps"]),
         adults=adults,
         children=children,
-        limit=12,
+        limit=24,
     )
+    full_18m_grid = _build_18m_comparison_grid(monthly.get("months", []), dest_strategies, months_ahead=18)
 
     return {
         "destination": dest_code,
@@ -953,10 +1105,12 @@ def get_destination_flights(dest_code: str, origin: str | None = None):
         "origin": eff_origin,
         "trip_type": trip_type,
         "alert_price_threshold": alert_price,
+        "route_config": dest_item or _build_default_destination(dest_code, search_cfg=search_cfg),
         "stats": stats,
         "decision": stats.get("decision"),
         "best_month": monthly.get("best_month"),
         "monthly_stats": monthly.get("months", []),
+        "full_18m_grid": full_18m_grid,
         "flights": rankings,
         "trends": trends,
         "smart_strategies": dest_strategies,
@@ -1362,6 +1516,332 @@ def manage_origin(code: str, name: str = "", action: str = "add"):
     }
 
 
+class DestinationRouteInput(BaseModel):
+    code: str
+    name: str = ""
+    alt_airports: list[str] | None = None
+    origins: list[str] | None = None
+    alert_price_threshold: float | None = None
+    trip_type: str | None = None
+    min_stay_days: int | None = None
+    max_stay_days: int | None = None
+    max_jumps: int | None = None
+    preferred_hubs: list[str] | None = None
+
+
+class BulkDestinationManageRequest(BaseModel):
+    action: str = "add_many"  # "add_many" | "update" | "remove"
+    destinations: list[DestinationRouteInput] = Field(default_factory=list)
+    codes: list[str] = Field(default_factory=list)
+    auto_analyze: bool = True
+    months_ahead: int = 18
+
+
+class BatchRouteAnalyzeRequest(BaseModel):
+    destinations: list[str] = Field(default_factory=list)
+    origins: list[str] | None = None
+    months_ahead: int = 18
+    max_jumps: int | None = None
+    include_direct_18m: bool = True
+    include_jumps: bool = True
+
+
+def _run_batch_routes_analysis_sync(
+    target_codes: list[str],
+    origins_override: list[str] | None = None,
+    months_ahead: int = 18,
+    max_jumps_override: int | None = None,
+    include_direct_18m: bool = True,
+    include_jumps: bool = True,
+):
+    """Executa análise completa (18 meses direto + Melhor Estratégia/Jump automática) para múltiplas rotas."""
+    cfg = load_config()
+    kiwi_provider.api_key = cfg.get("providers", {}).get("kiwi_api_key", "").strip()
+    search_cfg = cfg.get("search", {})
+    all_dests = list(search_cfg.get("destinations") or [])
+    wanted = {c.strip().upper() for c in target_codes if c and c.strip()}
+    selected = [d for d in all_dests if str(d.get("code") or "").upper() in wanted] if wanted else all_dests
+    if not selected:
+        return
+
+    global_origins = _get_configured_origins(search_cfg)
+    adults = search_cfg.get("adults", 1)
+    children = search_cfg.get("children", 0)
+    infants_on_lap = search_cfg.get("infants_on_lap", 0)
+    carry_on_bags = search_cfg.get("carry_on_bags", 0)
+    checked_bags = search_cfg.get("checked_bags", 0)
+    seat_type = search_cfg.get("seat_type", "economy")
+    max_stops = search_cfg.get("max_stops")
+    currency = search_cfg.get("currency", "BRL")
+    min_discount_pct = search_cfg.get("min_discount_percent_deal", 15.0)
+    horizon = max(1, min(18, int(months_ahead or 18)))
+
+    if include_direct_18m:
+        with recommendation_lock:
+            if not recommendation_state["is_running"]:
+                recommendation_state["is_running"] = True
+                recommendation_state["error"] = None
+                recommendation_state["progress"] = 0.0
+                recommendation_state["completed"] = 0
+            else:
+                include_direct_18m = False
+
+    if include_direct_18m:
+        recommendation_cancel_event.clear()
+        try:
+            pairs: list[tuple[str, dict[str, Any]]] = []
+            for d in selected:
+                d_origs = origins_override or [o.strip().upper() for o in (d.get("origins") or []) if o and o.strip()] or global_origins
+                for o in d_origs:
+                    if o != str(d.get("code") or "").upper():
+                        pairs.append((o, d))
+
+            total_steps = max(1, len(pairs))
+            for step_idx, (cur_orig, dest_item) in enumerate(pairs, start=1):
+                if recommendation_cancel_event.is_set():
+                    recommendation_state["error"] = "Interrompida pelo usuário"
+                    break
+                dest_code = str(dest_item.get("code") or "").upper()
+                dest_name = dest_item.get("name", dest_code)
+                recommendation_state["current_destination"] = f"{cur_orig} -> {dest_code} ({dest_name}) [{horizon}M]"
+
+                def progress_callback(current, total, s_idx=step_idx):
+                    overall = ((s_idx - 1) / total_steps) + (current / max(1, total)) * (1 / total_steps)
+                    recommendation_state["completed"] = current
+                    recommendation_state["total"] = total
+                    recommendation_state["progress"] = min(0.95, overall)
+
+                scanner.scan_best_months(
+                    origin=cur_orig,
+                    destination=dest_code,
+                    trip_type=dest_item.get("trip_type", search_cfg.get("default_trip_type", "round-trip")),
+                    min_stay_days=int(dest_item.get("min_stay_days") or search_cfg.get("default_min_stay_days", 7)),
+                    max_stay_days=int(dest_item.get("max_stay_days") or search_cfg.get("default_max_stay_days", 12)),
+                    adults=adults,
+                    children=children,
+                    infants_on_lap=infants_on_lap,
+                    carry_on_bags=carry_on_bags,
+                    checked_bags=checked_bags,
+                    currency=currency,
+                    seat_type=seat_type,
+                    max_stops=max_stops,
+                    alert_price=dest_item.get("alert_price_threshold"),
+                    min_discount_pct=min_discount_pct,
+                    months_ahead=horizon,
+                    samples_per_month=2 if IS_LOW_MEMORY_CLOUD else 3,
+                    progress_callback=progress_callback,
+                    cancel_event=recommendation_cancel_event,
+                    alt_airports=dest_item.get("alt_airports"),
+                )
+                gc.collect()
+
+            if include_jumps and not recommendation_cancel_event.is_set():
+                recommendation_state["current_destination"] = (
+                    f"Calculando melhor Estratégia/Jump ({horizon}M) para {len(selected)} rota(s)..."
+                )
+                smart_router.run_configured_18m_scan(
+                    cfg=cfg,
+                    origins_override=origins_override,
+                    destinations_override=[str(d.get("code") or "").upper() for d in selected],
+                    max_jumps_override=max_jumps_override,
+                    fetch_live=True,
+                    external_cancel_event=recommendation_cancel_event,
+                    months_ahead=horizon,
+                )
+        except Exception as exc:
+            logger.error(f"[BatchRoutes] Erro: {exc}", exc_info=True)
+            recommendation_state["error"] = str(exc)
+        finally:
+            recommendation_state["is_running"] = False
+            was_cancelled = recommendation_cancel_event.is_set()
+            recommendation_state["progress"] = 1.0 if not was_cancelled else recommendation_state.get("progress", 0.0)
+            recommendation_state["last_run"] = datetime.now().strftime("%d/%m/%Y %H:%M:%S") + (" (Interrompida)" if was_cancelled else "")
+    elif include_jumps:
+        smart_router.run_configured_18m_scan(
+            cfg=cfg,
+            origins_override=origins_override,
+            destinations_override=[str(d.get("code") or "").upper() for d in selected],
+            max_jumps_override=max_jumps_override,
+            fetch_live=True,
+            months_ahead=horizon,
+        )
+
+
+@app.post("/api/destinations/bulk-manage")
+def bulk_manage_destinations(req: BulkDestinationManageRequest):
+    """
+    Adiciona múltiplas rotas monitoradas de uma vez, edita parâmetros individuais de uma rota
+    ou remove rotas, com opção de disparar análise automática 18M + melhor Estratégia/Jump.
+    """
+    act = (req.action or "add_many").strip().lower()
+    cfg = load_config()
+    search_cfg = cfg.setdefault("search", {})
+    destinations: list[dict[str, Any]] = list(search_cfg.get("destinations") or [])
+    sr_cfg = normalize_smart_routing_config(search_cfg.get("smart_routing"))
+
+    added_codes: list[str] = []
+    updated_codes: list[str] = []
+    removed_codes: list[str] = []
+
+    if act == "add_many":
+        existing_codes = {str(d.get("code") or "").upper() for d in destinations}
+        for item in req.destinations:
+            code = _validate_iata_or_400(item.code, "destino")
+            if code in existing_codes:
+                continue
+            new_dest = _build_default_destination(
+                code,
+                name=item.name or code,
+                alert_price=item.alert_price_threshold,
+                search_cfg=search_cfg,
+            )
+            if item.trip_type in ("round-trip", "one-way"):
+                new_dest["trip_type"] = item.trip_type
+            if item.min_stay_days and item.min_stay_days >= 1:
+                new_dest["min_stay_days"] = int(item.min_stay_days)
+            if item.max_stay_days and item.max_stay_days >= 1:
+                new_dest["max_stay_days"] = max(new_dest["min_stay_days"], int(item.max_stay_days))
+            if item.origins:
+                clean_origs = [o.strip().upper() for o in item.origins if o and IATA_CODE_RE.match(o.strip().upper())]
+                if clean_origs:
+                    new_dest["origins"] = clean_origs
+            if item.max_jumps is not None:
+                new_dest["max_jumps"] = max(1, min(3, int(item.max_jumps)))
+            if item.preferred_hubs:
+                new_dest["preferred_hubs"] = [
+                    h.strip().upper() for h in item.preferred_hubs if h and IATA_CODE_RE.match(h.strip().upper())
+                ]
+            if item.alt_airports is not None:
+                new_dest["alt_airports"] = [
+                    a.strip().upper() for a in item.alt_airports if a and IATA_CODE_RE.match(a.strip().upper()) and a.strip().upper() != code
+                ]
+            destinations.append(new_dest)
+            existing_codes.add(code)
+            added_codes.append(code)
+
+        search_cfg["destinations"] = destinations
+        save_config(cfg)
+
+        analysis_started = False
+        if req.auto_analyze and added_codes:
+            threading.Thread(
+                target=_run_batch_routes_analysis_sync,
+                args=(added_codes, None, req.months_ahead, None, True, sr_cfg["enabled"]),
+                daemon=True,
+            ).start()
+            analysis_started = True
+
+        return {
+            "status": "ok",
+            "added": added_codes,
+            "total_destinations": len(destinations),
+            "analysis_started": analysis_started,
+            "message": (
+                f"{len(added_codes)} rota(s) adicionada(s) ({', '.join(added_codes)})"
+                + (" e análise 18M + Jump iniciada!" if analysis_started else "!")
+                if added_codes
+                else "Todas as rotas selecionadas já estavam monitoradas."
+            ),
+        }
+
+    if act == "update":
+        for item in req.destinations:
+            code = _validate_iata_or_400(item.code, "destino")
+            target = next((d for d in destinations if str(d.get("code") or "").upper() == code), None)
+            if target is None:
+                target = _build_default_destination(code, name=item.name or code, search_cfg=search_cfg)
+                destinations.append(target)
+            if item.name:
+                target["name"] = item.name.strip()
+            if item.alert_price_threshold is not None:
+                target["alert_price_threshold"] = float(item.alert_price_threshold) if item.alert_price_threshold > 0 else None
+            if item.trip_type in ("round-trip", "one-way"):
+                target["trip_type"] = item.trip_type
+            if item.min_stay_days is not None and item.min_stay_days >= 1:
+                target["min_stay_days"] = int(item.min_stay_days)
+            if item.max_stay_days is not None and item.max_stay_days >= 1:
+                target["max_stay_days"] = max(int(target.get("min_stay_days") or 1), int(item.max_stay_days))
+            if item.origins is not None:
+                clean_origs = [o.strip().upper() for o in item.origins if o and IATA_CODE_RE.match(o.strip().upper())]
+                if clean_origs:
+                    target["origins"] = clean_origs
+                else:
+                    target.pop("origins", None)
+            if item.max_jumps is not None:
+                target["max_jumps"] = max(1, min(3, int(item.max_jumps)))
+            if item.preferred_hubs is not None:
+                target["preferred_hubs"] = [
+                    h.strip().upper() for h in item.preferred_hubs if h and IATA_CODE_RE.match(h.strip().upper())
+                ]
+            if item.alt_airports is not None:
+                target["alt_airports"] = [
+                    a.strip().upper() for a in item.alt_airports if a and IATA_CODE_RE.match(a.strip().upper()) and a.strip().upper() != code
+                ]
+            updated_codes.append(code)
+
+        search_cfg["destinations"] = destinations
+        save_config(cfg)
+
+        analysis_started = False
+        if req.auto_analyze and updated_codes:
+            threading.Thread(
+                target=_run_batch_routes_analysis_sync,
+                args=(updated_codes, None, req.months_ahead, None, False, True),
+                daemon=True,
+            ).start()
+            analysis_started = True
+
+        return {
+            "status": "ok",
+            "updated": updated_codes,
+            "analysis_started": analysis_started,
+            "message": f"Rota(s) {', '.join(updated_codes)} atualizada(s) com sucesso!",
+        }
+
+    if act == "remove":
+        to_remove = {c.strip().upper() for c in req.codes if c and c.strip()}
+        before = len(destinations)
+        destinations = [d for d in destinations if str(d.get("code") or "").upper() not in to_remove]
+        removed_codes = sorted(to_remove)
+        if len(destinations) == before:
+            return {"status": "noop", "removed": [], "message": "Nenhuma rota correspondente encontrada."}
+        search_cfg["destinations"] = destinations
+        save_config(cfg)
+        return {
+            "status": "ok",
+            "removed": removed_codes,
+            "total_destinations": len(destinations),
+            "message": f"Rota(s) {', '.join(removed_codes)} removida(s) do monitoramento.",
+        }
+
+    raise HTTPException(status_code=400, detail="Ação inválida. Use add_many, update ou remove.")
+
+
+@app.post("/api/routes/analyze-batch")
+def analyze_routes_batch(req: BatchRouteAnalyzeRequest):
+    """Dispara análise 18M + melhor Estratégia/Jump automática para um conjunto de rotas selecionadas."""
+    cfg = load_config()
+    all_codes = [str(d.get("code") or "").upper() for d in (cfg.get("search", {}).get("destinations") or []) if d.get("code")]
+    target_codes = [c.strip().upper() for c in req.destinations if c and IATA_CODE_RE.match(c.strip().upper())] or all_codes
+    if not target_codes:
+        raise HTTPException(status_code=400, detail="Nenhuma rota configurada para analisar.")
+
+    origs = [o.strip().upper() for o in (req.origins or []) if o and IATA_CODE_RE.match(o.strip().upper())] or None
+    horizon = max(1, min(18, int(req.months_ahead or 18)))
+
+    threading.Thread(
+        target=_run_batch_routes_analysis_sync,
+        args=(target_codes, origs, horizon, req.max_jumps, req.include_direct_18m, req.include_jumps),
+        daemon=True,
+    ).start()
+    return {
+        "status": "started",
+        "destinations": target_codes,
+        "months_ahead": horizon,
+        "message": f"Análise inteligente de {horizon} meses + Jumps iniciada para {len(target_codes)} rota(s)!",
+    }
+
+
 @app.post("/api/destinations/quick-add")
 def quick_add_destination(code: str, name: str = "", alert_price: float | None = None):
     """Adiciona rapidamente um novo destino ao monitoramento sem duplicar códigos existentes ou alt_airports."""
@@ -1598,10 +2078,20 @@ def trigger_single_route_scan(
 
 class SmartStrategyScanRequest(BaseModel):
     origin: str = "ALL"
+    origins: list[str] | None = None
     destinations: list[str] | None = None
     max_jumps: int | None = None  # None -> usa config.json (padrão 1 salto)
     transfer_buffer_days: int | None = None
     preferred_hubs: list[str] | None = None
+    months_ahead: int = 18
+    trip_type: str | None = None
+    min_stay_days: int | None = None
+    max_stay_days: int | None = None
+    adults: int | None = None
+    children: int | None = None
+    carry_on_bags: int | None = None
+    checked_bags: int | None = None
+    seat_type: str | None = None
     fetch_live: bool = False
     save_preferences: bool = False
 
@@ -1613,10 +2103,11 @@ def get_smart_strategies(
     max_jumps: int | None = None,
     year_month: str | None = None,
     only_cheaper: bool = False,
+    months_ahead: int = 18,
 ):
     """
     Retorna estratégias inteligentes & jumps multi-salto (1..3 saltos) nos próximos 18 meses
-    para os destinos configurados, incluindo comparativo mensal Direto × Via Jump.
+    para os destinos configurados, incluindo grade completa de 18 meses Normal × Via Jump.
     """
     cfg = load_config()
     search_cfg = cfg.get("search", {})
@@ -1629,6 +2120,7 @@ def get_smart_strategies(
     configured_dest_codes = [str(d.get("code", "")).upper() for d in destinations_cfg if d.get("code")]
     adults = max(1, int(search_cfg.get("adults", 1) or 1))
     children = max(0, int(search_cfg.get("children", 0) or 0))
+    horizon = max(1, min(18, int(months_ahead or 18)))
 
     strategies = history_engine.get_smart_strategies(
         origin=eff_origin,
@@ -1640,10 +2132,9 @@ def get_smart_strategies(
         only_cheaper=only_cheaper,
         adults=adults,
         children=children,
-        limit=160,
+        limit=200,
     )
 
-    # Se ainda não há estratégias persistidas, gera rapidamente a partir do banco local (0 chamadas de rede)
     if not strategies and not smart_router.get_status().get("is_running") and configured_dest_codes:
         target_dests = [eff_dest] if eff_dest != "ALL" else configured_dest_codes
         target_origs = [eff_origin] if eff_origin != "ALL" else configured_origins
@@ -1653,40 +2144,69 @@ def get_smart_strategies(
             destinations_override=target_dests,
             max_jumps_override=eff_max_jumps,
             fetch_live=False,
+            months_ahead=horizon,
         )
         if year_month and year_month.upper() != "ALL":
             strategies = [s for s in strategies if s.get("year_month") == year_month]
         if only_cheaper:
             strategies = [s for s in strategies if s.get("is_cheaper_than_direct")]
 
-    # Monta comparativo mensal (Direto vs Melhor Jump) ao longo dos 18 meses
-    monthly_map: dict[str, dict[str, Any]] = {}
-    for s in strategies:
-        ym = s.get("year_month") or ""
-        if not ym:
-            continue
-        cur = monthly_map.get(ym)
-        sav = float(s.get("net_savings_brl") if s.get("net_savings_brl") is not None else (s.get("net_savings") or 0.0))
-        tot = float(s.get("total_price_brl") or s.get("total_price") or 0.0)
-        base = s.get("baseline_price_brl") if s.get("baseline_price_brl") is not None else s.get("baseline_price")
-        if cur is None or sav > cur["best_savings"] or (sav == cur["best_savings"] and tot < cur["best_jump_price"]):
-            monthly_map[ym] = {
-                "year_month": ym,
-                "month_name": s.get("month_name") or ym,
-                "best_jump_price": round(tot, 2),
-                "direct_price": round(float(base), 2) if base is not None else None,
-                "best_savings": round(sav, 2),
-                "best_savings_pct": float(s.get("savings_pct") or 0.0),
-                "best_path": s.get("path_label"),
-                "destination": s.get("destination"),
-                "jumps": int(s.get("jumps") or 1),
-                "is_cheaper": bool(s.get("is_cheaper_than_direct")),
-                "count": (cur["count"] + 1) if cur else 1,
-            }
-        else:
-            cur["count"] += 1
+    # Monta os dados mensais diretos para preencher a grade completa dos 18 meses (Normal × Jump)!
+    direct_monthly_pool: list[dict[str, Any]] = []
+    if eff_dest != "ALL":
+        d_item = next((d for d in destinations_cfg if str(d.get("code") or "").upper() == eff_dest), None)
+        airports = expand_destination_airports(eff_dest, d_item.get("alt_airports") if d_item else None)
+        dm = history_engine.get_monthly_stats(
+            eff_origin, eff_dest,
+            trip_type=d_item.get("trip_type") if d_item else None,
+            adults=adults, children=children, destinations=airports,
+            allowed_origins=configured_origins,
+        )
+        direct_monthly_pool = dm.get("months", [])
+    elif getattr(history_engine, "use_turso", False) and destinations_cfg:
+        bulk_sum = history_engine.get_bulk_destinations_summary(
+            eff_origin, destinations_cfg, adults=adults, children=children, allowed_origins=configured_origins
+        )
+        for _, (_, m_obj) in bulk_sum.items():
+            direct_monthly_pool.extend(m_obj.get("months", []))
+    elif destinations_cfg:
+        for d_item in destinations_cfg:
+            d_code = str(d_item.get("code") or "").upper()
+            if not d_code:
+                continue
+            airports = expand_destination_airports(d_code, d_item.get("alt_airports"))
+            dm = history_engine.get_monthly_stats(
+                eff_origin,
+                d_code,
+                trip_type=d_item.get("trip_type") or search_cfg.get("default_trip_type", "round-trip"),
+                adults=adults,
+                children=children,
+                destinations=airports,
+                allowed_origins=configured_origins,
+            )
+            direct_monthly_pool.extend(dm.get("months", []))
 
-    monthly_comparison = sorted(monthly_map.values(), key=lambda x: x["year_month"])
+    full_18m_grid = _build_18m_comparison_grid(direct_monthly_pool, strategies, months_ahead=horizon)
+
+    monthly_comparison = [
+        {
+            "year_month": cell["year_month"],
+            "month_name": cell["month_name"],
+            "best_jump_price": cell["jump_price"],
+            "direct_price": cell["direct_price"],
+            "best_savings": cell["jump_savings"],
+            "best_savings_pct": cell["jump_savings_pct"],
+            "best_path": cell["jump_path"],
+            "destination": cell["jump_destination"] or cell["direct_destination"],
+            "jumps": cell["jump_jumps"] or 1,
+            "is_cheaper": cell["jump_is_cheaper"],
+            "winner": cell["winner"],
+            "count": 1 if (cell["jump_price"] or cell["direct_price"]) else 0,
+        }
+        for cell in full_18m_grid
+        if cell["jump_price"] is not None or cell["direct_price"] is not None
+    ]
+
     cheaper_list = [s for s in strategies if s.get("is_cheaper_than_direct")]
     best_strategy = cheaper_list[0] if cheaper_list else (strategies[0] if strategies else None)
     optimized_dests = sorted({s.get("destination") for s in cheaper_list if s.get("destination")})
@@ -1706,8 +2226,10 @@ def get_smart_strategies(
             "best_savings_pct": float(best_strategy.get("savings_pct") or 0.0) if best_strategy else 0.0,
             "best_path": best_strategy.get("path_label") if best_strategy else None,
             "best_month": best_strategy.get("month_name") if best_strategy else None,
-            "months_covered": len(monthly_comparison),
+            "months_covered": sum(1 for c in full_18m_grid if c["direct_price"] is not None or c["jump_price"] is not None),
+            "months_with_jump": sum(1 for c in full_18m_grid if c["jump_price"] is not None),
         },
+        "full_18m_grid": full_18m_grid,
         "monthly_comparison": monthly_comparison,
         "strategies": strategies,
     }
@@ -1716,9 +2238,8 @@ def get_smart_strategies(
 @app.post("/api/strategies/scan")
 def trigger_smart_strategies_scan(req: SmartStrategyScanRequest):
     """
-    Dispara análise inteligente de Estratégias & Jumps (18 meses) para destinos configurados.
-    - fetch_live=False: executa instantaneamente sobre todo o histórico SQLite.
-    - fetch_live=True: busca pernas intermediárias faltantes ao vivo (Google Flights + Kiwi) em background.
+    Dispara análise inteligente de Estratégias & Jumps (até 18 meses) para origens/destinos selecionados.
+    Suporta personalização individual (origens, destinos, saltos, estadia, passageiros, horizonte 6/12/18M).
     """
     cfg = load_config()
     kiwi_provider.api_key = cfg.get("providers", {}).get("kiwi_api_key", "").strip()
@@ -1734,15 +2255,36 @@ def trigger_smart_strategies_scan(req: SmartStrategyScanRequest):
             c.strip().upper() for c in req.preferred_hubs if c and IATA_CODE_RE.match(c.strip().upper())
         ]
 
+    horizon = max(1, min(18, int(req.months_ahead or 18)))
+    search_overrides: dict[str, Any] = {}
+    if req.trip_type in ("round-trip", "one-way"):
+        search_overrides["default_trip_type"] = req.trip_type
+    if req.min_stay_days and req.min_stay_days >= 1:
+        search_overrides["default_min_stay_days"] = int(req.min_stay_days)
+    if req.max_stay_days and req.max_stay_days >= 1:
+        search_overrides["default_max_stay_days"] = int(req.max_stay_days)
+    if req.adults and req.adults >= 1:
+        search_overrides["adults"] = int(req.adults)
+    if req.children is not None and req.children >= 0:
+        search_overrides["children"] = int(req.children)
+    if req.carry_on_bags is not None and req.carry_on_bags >= 0:
+        search_overrides["carry_on_bags"] = int(req.carry_on_bags)
+    if req.checked_bags is not None and req.checked_bags >= 0:
+        search_overrides["checked_bags"] = int(req.checked_bags)
+    if req.seat_type:
+        search_overrides["seat_type"] = req.seat_type
+
     if req.save_preferences:
         search_cfg["smart_routing"] = sr_cfg
         save_config(cfg)
 
-    origins_override = (
-        [req.origin.strip().upper()]
-        if (req.origin and req.origin.strip().upper() != "ALL")
-        else _get_configured_origins(search_cfg)
-    )
+    if req.origins:
+        origins_override = [o.strip().upper() for o in req.origins if o and IATA_CODE_RE.match(o.strip().upper())]
+    elif req.origin and req.origin.strip().upper() != "ALL":
+        origins_override = [req.origin.strip().upper()]
+    else:
+        origins_override = _get_configured_origins(search_cfg)
+
     dests_override = [d.strip().upper() for d in req.destinations if d and d.strip()] if req.destinations else None
 
     if not req.fetch_live:
@@ -1754,6 +2296,8 @@ def trigger_smart_strategies_scan(req: SmartStrategyScanRequest):
             transfer_buffer_override=sr_cfg["transfer_buffer_days"],
             preferred_hubs_override=sr_cfg["preferred_hubs"],
             fetch_live=False,
+            months_ahead=horizon,
+            search_overrides=search_overrides,
         )
         cheaper = sum(1 for s in found if s.get("is_cheaper_than_direct"))
         return {
@@ -1762,7 +2306,8 @@ def trigger_smart_strategies_scan(req: SmartStrategyScanRequest):
             "strategies_found": len(found),
             "cheaper_count": cheaper,
             "max_jumps": sr_cfg["max_jumps"],
-            "message": f"Análise instantânea concluída: {len(found)} estratégias ({cheaper} mais baratas que o direto).",
+            "months_ahead": horizon,
+            "message": f"Análise instantânea ({horizon}M) concluída: {len(found)} estratégias ({cheaper} mais baratas que o direto).",
         }
 
     if smart_router.get_status().get("is_running"):
@@ -1770,22 +2315,25 @@ def trigger_smart_strategies_scan(req: SmartStrategyScanRequest):
 
     threading.Thread(
         target=smart_router.run_configured_18m_scan,
-        args=(
-            cfg,
-            origins_override,
-            dests_override,
-            sr_cfg["max_jumps"],
-            sr_cfg["transfer_buffer_days"],
-            sr_cfg["preferred_hubs"],
-            True,
-        ),
+        kwargs={
+            "cfg": cfg,
+            "origins_override": origins_override,
+            "destinations_override": dests_override,
+            "max_jumps_override": sr_cfg["max_jumps"],
+            "transfer_buffer_override": sr_cfg["transfer_buffer_days"],
+            "preferred_hubs_override": sr_cfg["preferred_hubs"],
+            "fetch_live": True,
+            "months_ahead": horizon,
+            "search_overrides": search_overrides,
+        },
         daemon=True,
     ).start()
     return {
         "status": "started",
         "is_running": True,
         "max_jumps": sr_cfg["max_jumps"],
-        "message": f"Garimpo inteligente 18M iniciado (até {sr_cfg['max_jumps']} salto(s))!",
+        "months_ahead": horizon,
+        "message": f"Garimpo inteligente de {horizon} meses iniciado (até {sr_cfg['max_jumps']} salto(s))!",
     }
 
 

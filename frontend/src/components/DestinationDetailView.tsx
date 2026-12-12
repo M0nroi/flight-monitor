@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import {
   Activity,
   ArrowRight,
@@ -6,11 +6,13 @@ import {
   CalendarSearch,
   CheckCircle2,
   Clock,
+  Edit3,
   ExternalLink,
   Gauge,
   GitBranch,
   LineChart as LineChartIcon,
   Radar,
+  Save,
   ShieldCheck,
   TrainFront,
   TrendingDown,
@@ -33,10 +35,11 @@ import { FlightProviderLinks } from "@/components/FlightProviderLinks";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { getAirportMeta } from "@/lib/airports";
 import { applyFlightFilters, getDisplayPrice } from "@/lib/filterFlights";
-import type { DestinationDetailResponse, DynamicFiltersState } from "@/lib/types";
+import type { DestinationConfig, DestinationDetailResponse, DynamicFiltersState } from "@/lib/types";
 import { cn, formatBRL, formatCurrency, formatDateBR, formatDuration } from "@/lib/utils";
 
 interface DestinationDetailViewProps {
@@ -45,7 +48,8 @@ interface DestinationDetailViewProps {
   filters: DynamicFiltersState;
   onFiltersChange: (next: DynamicFiltersState) => void;
   onTriggerRecScan: (force: boolean) => void;
-  onScanDestStrategies?: (destCode: string) => void;
+  onScanDestStrategies?: (destCode: string, maxJumps?: number) => void;
+  onUpdateRouteConfig?: (updated: DestinationConfig, reanalyze?: boolean) => Promise<void> | void;
   onOpenStrategies?: () => void;
   strategiesBusy?: boolean;
 }
@@ -57,11 +61,64 @@ export function DestinationDetailView({
   onFiltersChange,
   onTriggerRecScan,
   onScanDestStrategies,
+  onUpdateRouteConfig,
   onOpenStrategies,
   strategiesBusy,
 }: DestinationDetailViewProps) {
+  const [showRouteEditor, setShowRouteEditor] = useState(false);
+  const [routeOriginsText, setRouteOriginsText] = useState("");
+  const [routeMinStay, setRouteMinStay] = useState(7);
+  const [routeMaxStay, setRouteMaxStay] = useState(12);
+  const [routeAlert, setRouteAlert] = useState("");
+  const [routeMaxJumps, setRouteMaxJumps] = useState(1);
+  const [routePrefHubs, setRoutePrefHubs] = useState("");
+  const [savingRoute, setSavingRoute] = useState(false);
+
   const flights = data?.flights || [];
   const filteredFlights = useMemo(() => applyFlightFilters(flights, filters), [flights, filters]);
+
+  const openEditor = () => {
+    const rc = data?.route_config;
+    setRouteOriginsText((rc?.origins || (data?.origin && data.origin !== "ALL" ? [data.origin] : ["GRU"])).join(", "));
+    setRouteMinStay(rc?.min_stay_days ?? 7);
+    setRouteMaxStay(rc?.max_stay_days ?? 12);
+    setRouteAlert(rc?.alert_price_threshold ? String(rc.alert_price_threshold) : "");
+    setRouteMaxJumps(rc?.max_jumps ?? data?.smart_routing_config?.max_jumps ?? 1);
+    setRoutePrefHubs((rc?.preferred_hubs || []).join(", "));
+    setShowRouteEditor((v) => !v);
+  };
+
+  const handleSaveRoute = async (reanalyze = false) => {
+    if (!data || !onUpdateRouteConfig || savingRoute) return;
+    setSavingRoute(true);
+    try {
+      const origs = routeOriginsText
+        .split(/[,;\s]+/)
+        .map((x) => x.trim().toUpperCase())
+        .filter((x) => /^[A-Z]{3}$/.test(x));
+      const hubs = routePrefHubs
+        .split(/[,;\s]+/)
+        .map((x) => x.trim().toUpperCase())
+        .filter((x) => /^[A-Z]{3}$/.test(x));
+      await onUpdateRouteConfig(
+        {
+          code: data.destination,
+          name: data.route_config?.name || data.destination,
+          origins: origs.length > 0 ? origs : undefined,
+          trip_type: data.route_config?.trip_type || data.trip_type || "round-trip",
+          min_stay_days: Math.max(1, routeMinStay),
+          max_stay_days: Math.max(routeMinStay, routeMaxStay),
+          alert_price_threshold: routeAlert ? Number(routeAlert) : null,
+          max_jumps: Math.max(1, Math.min(3, routeMaxJumps)),
+          preferred_hubs: hubs,
+        },
+        reanalyze
+      );
+      setShowRouteEditor(false);
+    } finally {
+      setSavingRoute(false);
+    }
+  };
 
   if (loading && !data) {
     return (
@@ -96,24 +153,89 @@ export function DestinationDetailView({
 
   return (
     <div className="space-y-6">
-      {/* Banner Aeroportos Metropolitanos & Auditoria do Lote */}
-      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="font-bold text-foreground">
-            Aeroportos monitorados em {data.destination}:
-          </span>
-          {data.airports_included.map((code) => (
-            <Badge key={code} variant="default" className="font-mono">
-              {code}
-            </Badge>
-          ))}
+      {/* Banner Aeroportos Metropolitanos + Personalização Individual & Auditoria */}
+      <div className="space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-bold text-foreground">
+              Aeroportos monitorados em {data.destination}:
+            </span>
+            {data.airports_included.map((code) => (
+              <Badge key={code} variant="default" className="font-mono">
+                {code}
+              </Badge>
+            ))}
+            {data.route_config && (
+              <Badge variant="outline" className="text-[10px]">
+                Estadia {data.route_config.min_stay_days ?? 7}–{data.route_config.max_stay_days ?? 12}d · Até{" "}
+                {data.route_config.max_jumps ?? data.smart_routing_config?.max_jumps ?? 1} salto(s)
+              </Badge>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {onUpdateRouteConfig && (
+              <Button variant="outline" size="xs" onClick={openEditor}>
+                <Edit3 className="h-3 w-3" />
+                Personalizar Rota
+              </Button>
+            )}
+            {data.validation && (
+              <Badge variant={data.validation.is_valid ? "emerald" : "amber"}>
+                <ShieldCheck className="h-3 w-3" />
+                Lote validado ({data.validation.valid_count}/{data.validation.checked_count} •{" "}
+                {data.validation.duplicates_found} duplicatas)
+              </Badge>
+            )}
+          </div>
         </div>
-        {data.validation && (
-          <Badge variant={data.validation.is_valid ? "emerald" : "amber"}>
-            <ShieldCheck className="h-3 w-3" />
-            Lote validado ({data.validation.valid_count}/{data.validation.checked_count} •{" "}
-            {data.validation.duplicates_found} duplicatas)
-          </Badge>
+
+        {showRouteEditor && onUpdateRouteConfig && (
+          <Card className="border-indigo-500/40 bg-indigo-950/20">
+            <CardContent className="space-y-3 p-3.5 text-xs">
+              <div className="font-bold text-indigo-200">
+                Personalizar Detalhes Individuais de {data.destination}
+              </div>
+              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
+                <div>
+                  <label className="mb-1 block text-[10px] text-muted-foreground">Origens da rota</label>
+                  <Input value={routeOriginsText} onChange={(e) => setRouteOriginsText(e.target.value.toUpperCase())} placeholder="GRU, VCP" className="h-8 font-mono text-xs uppercase" />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[10px] text-muted-foreground">Estadia mín (d)</label>
+                  <Input type="number" min={1} value={routeMinStay} onChange={(e) => setRouteMinStay(Math.max(1, Number(e.target.value) || 7))} className="h-8 text-xs" />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[10px] text-muted-foreground">Estadia máx (d)</label>
+                  <Input type="number" min={1} value={routeMaxStay} onChange={(e) => setRouteMaxStay(Math.max(routeMinStay, Number(e.target.value) || 12))} className="h-8 text-xs" />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[10px] text-muted-foreground">Teto Alerta (R$)</label>
+                  <Input type="number" min={0} value={routeAlert} onChange={(e) => setRouteAlert(e.target.value)} className="h-8 text-xs" />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[10px] text-muted-foreground">Máx. Saltos Jump</label>
+                  <select value={String(routeMaxJumps)} onChange={(e) => setRouteMaxJumps(Number(e.target.value) || 1)} className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs font-bold">
+                    <option value="1">1 Salto (Padrão)</option>
+                    <option value="2">Até 2 Saltos</option>
+                    <option value="3">Até 3 Saltos</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[10px] text-muted-foreground">Hubs desta rota</label>
+                  <Input value={routePrefHubs} onChange={(e) => setRoutePrefHubs(e.target.value.toUpperCase())} placeholder="Auto (ex: MAD, LIS)" className="h-8 font-mono text-xs uppercase" />
+                </div>
+              </div>
+              <div className="flex justify-end gap-2">
+                <Button variant="outline" size="xs" onClick={() => setShowRouteEditor(false)}>Cancelar</Button>
+                <Button variant="default" size="xs" disabled={savingRoute} onClick={() => handleSaveRoute(false)}>
+                  <Save className="h-3 w-3" /> Salvar
+                </Button>
+                <Button variant="emerald" size="xs" disabled={savingRoute} onClick={() => handleSaveRoute(true)}>
+                  <Radar className="h-3 w-3" /> Salvar & Recalcular Jump
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
         )}
       </div>
 
@@ -258,10 +380,12 @@ export function DestinationDetailView({
               </ResponsiveContainer>
             </div>
 
-            {/* Pills Mensais Interativos (clicáveis para filtrar tabela) */}
+            {/* Grade Completa dos 18 Meses (Normal × Jump) — clicável para filtrar tabela */}
             <div>
-              <div className="mb-2 flex items-center justify-between text-[11px] text-muted-foreground">
-                <span>Clique em um mês para filtrar os voos da tabela abaixo:</span>
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                <span>
+                  Mapa completo dos 18 meses ({monthlyStats.length}/18 com tarifa publicada · clique num mês para filtrar):
+                </span>
                 {filters.selectedMonth && (
                   <button
                     type="button"
@@ -273,39 +397,78 @@ export function DestinationDetailView({
                 )}
               </div>
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
-                {monthlyStats.map((m) => {
-                  const isTop = m.year_month === bestMonth.year_month;
-                  const isSelected = filters.selectedMonth === m.year_month;
+                {(data.full_18m_grid && data.full_18m_grid.length > 0
+                  ? data.full_18m_grid
+                  : monthlyStats.map((m) => ({
+                      year_month: m.year_month,
+                      month_name: m.month_name,
+                      direct_price: m.min_price,
+                      direct_provider: m.cheapest_provider,
+                      direct_samples: m.total_samples,
+                      jump_price: null,
+                      jump_savings: 0,
+                      jump_savings_pct: 0,
+                      jump_is_cheaper: false,
+                      winner: m.min_price ? ("direct" as const) : ("pending" as const),
+                    }))
+                ).map((cell) => {
+                  const isTop = cell.year_month === bestMonth.year_month;
+                  const isSelected = filters.selectedMonth === cell.year_month;
+                  const jumpWins = cell.winner === "jump" && cell.jump_price !== null;
+                  const hasData = cell.direct_price !== null || cell.jump_price !== null;
                   return (
                     <button
-                      key={m.year_month}
+                      key={cell.year_month}
                       type="button"
+                      disabled={!hasData}
                       onClick={() =>
+                        hasData &&
                         onFiltersChange({
                           ...filters,
-                          selectedMonth: isSelected ? null : m.year_month,
+                          selectedMonth: isSelected ? null : cell.year_month,
                         })
                       }
                       className={cn(
                         "rounded-xl border p-2.5 text-left transition-all",
+                        !hasData && "cursor-default border-dashed border-border/50 bg-background/25 opacity-60",
                         isSelected
                           ? "border-amber-400 bg-amber-500/15 ring-1 ring-amber-400/50"
+                          : jumpWins
+                          ? "border-emerald-500/50 bg-emerald-500/12"
                           : isTop
                           ? "border-emerald-500/40 bg-emerald-500/10"
-                          : "border-border/70 bg-secondary/40 hover:border-border"
+                          : hasData
+                          ? "border-border/70 bg-secondary/40 hover:border-border"
+                          : ""
                       )}
                     >
                       <div className="flex items-center justify-between text-[11px] font-bold">
-                        <span className={isTop ? "text-emerald-300" : "text-foreground"}>
-                          {m.month_name}
+                        <span className={jumpWins || isTop ? "text-emerald-300" : "text-foreground"}>
+                          {cell.month_name.slice(0, 3)} {cell.year_month.slice(2, 4)}
                         </span>
-                        {isTop && <span className="text-[9px] text-emerald-400">TOP</span>}
+                        {jumpWins && cell.jump_savings > 0 ? (
+                          <span className="rounded bg-emerald-500/25 px-1 font-mono text-[9px] text-emerald-300">
+                            Jump -{cell.jump_savings_pct}%
+                          </span>
+                        ) : isTop ? (
+                          <span className="text-[9px] text-emerald-400">TOP</span>
+                        ) : !hasData ? (
+                          <span className="text-[9px] text-muted-foreground">Sem tarifa</span>
+                        ) : null}
                       </div>
                       <div className="mt-1 font-mono text-sm font-black text-foreground tabular-nums">
-                        {formatBRL(m.min_price)}
+                        {cell.direct_price ? formatBRL(cell.direct_price) : "--"}
                       </div>
                       <div className="mt-0.5 text-[10px] text-muted-foreground">
-                        {m.cheapest_provider} • {m.total_samples} ofertas
+                        {cell.jump_price ? (
+                          <span className="font-mono font-bold text-emerald-300">
+                            Jump: {formatBRL(cell.jump_price)}
+                          </span>
+                        ) : hasData ? (
+                          `${cell.direct_provider || "Direto"} • ${cell.direct_samples || 1} of.`
+                        ) : (
+                          "Ainda não aberto"
+                        )}
                       </div>
                     </button>
                   );
@@ -421,18 +584,35 @@ export function DestinationDetailView({
                       </div>
                     </div>
 
+                    <div className="grid grid-cols-2 gap-2 rounded-lg border border-border/60 bg-background/45 p-2 text-xs">
+                      <div>
+                        <span className="block text-[10px] uppercase text-muted-foreground">No Normal (Direto)</span>
+                        <span
+                          className={cn(
+                            "font-mono text-sm font-bold tabular-nums",
+                            strat.is_cheaper_than_direct ? "text-slate-400 line-through" : "text-foreground"
+                          )}
+                        >
+                          {strat.baseline_price ? formatCurrency(strat.baseline_price, strat.currency) : "--"}
+                        </span>
+                      </div>
+                      <div className="text-right">
+                        <span className="block text-[10px] uppercase text-emerald-300">Com Jump (Agora)</span>
+                        <span className="font-mono text-base font-black text-emerald-300 tabular-nums">
+                          {formatCurrency(strat.total_price, strat.currency)}
+                        </span>
+                      </div>
+                    </div>
+
                     <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-muted-foreground">
                       <span>
                         {strat.month_name} · {strat.jumps} salto(s) · Ida {formatDateBR(strat.departure_date)}
                       </span>
-                      {strat.baseline_price ? (
-                        <span>
-                          Direto:{" "}
-                          <span className="font-mono line-through">
-                            {formatCurrency(strat.baseline_price, strat.currency)}
-                          </span>
-                        </span>
-                      ) : null}
+                      {strat.is_cheaper_than_direct && strat.baseline_price && (
+                        <Badge variant="emerald" className="text-[10px] font-bold">
+                          Economia de {formatCurrency(strat.net_savings, strat.currency)} ({strat.savings_pct}%)
+                        </Badge>
+                      )}
                     </div>
 
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">

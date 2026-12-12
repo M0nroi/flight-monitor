@@ -5,6 +5,7 @@
 @layer base {
   :root,
   .dark {
+    color-scheme: dark;
     --background: 224 38% 6%;
     --foreground: 213 31% 94%;
     --card: 223 32% 9%;
@@ -38,6 +39,13 @@
       radial-gradient(ellipse 80% 50% at 50% -20%, rgba(99, 102, 241, 0.14), transparent),
       radial-gradient(ellipse 60% 40% at 85% 0%, rgba(16, 185, 129, 0.08), transparent);
     background-attachment: fixed;
+  }
+  select {
+    color-scheme: dark;
+  }
+  select option {
+    background-color: #0b1220;
+    color: #f1f5f9;
   }
 }
 
