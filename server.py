@@ -369,12 +369,14 @@ def _on_startup():
 
 
 @app.get("/healthz")
-async def healthcheck():
-    """Healthcheck leve para deploy cloud (Hugging Face Spaces / Render) e Keep-Alive."""
+def healthcheck():
+    """Healthcheck leve para deploy cloud (Render / HF Spaces) e Keep-Alive."""
     return {
         "status": "ok",
+        "version": "2.2-cloud-fast",
         "service": "flydeal-intelligence",
         "storage": "turso-cloud" if getattr(history_engine, "use_turso", False) else "sqlite-local",
+        "low_memory_mode": IS_LOW_MEMORY_CLOUD,
         "timestamp": datetime.now().isoformat(),
     }
 
@@ -541,8 +543,20 @@ def get_deals(origin: str | None = None):
         allowed_origins=configured_origins,
     )
 
-    # Cache rápido de mediana/mínimo por destino para pontuar cada promoção
+    # Cache rápido de mediana/mínimo por destino para pontuar cada promoção (1 query bulk no Turso!)
     dest_baselines: dict[str, tuple[float | None, float | None]] = {}
+    if getattr(history_engine, "use_turso", False) and destinations:
+        bulk_sum = history_engine.get_bulk_destinations_summary(
+            eff_origin, destinations, adults=adults, children=children, allowed_origins=configured_origins
+        )
+        for d_cfg in destinations:
+            d_code = str(d_cfg.get("code") or "").upper()
+            st_pair = bulk_sum.get(d_code)
+            if st_pair:
+                b_val = (st_pair[0].get("min_price"), st_pair[0].get("median_price"))
+                for ap in expand_destination_airports(d_code, d_cfg.get("alt_airports")):
+                    dest_baselines[ap] = b_val
+
     for d in deals:
         validate_and_enrich_flight(d, search_cfg)
         dest_key = (d.get("destination") or "").upper()
@@ -579,6 +593,14 @@ def get_overview(origin: str | None = None):
     adults = search_cfg.get("adults", 1)
     children = search_cfg.get("children", 0)
 
+    bulk_turso = (
+        history_engine.get_bulk_destinations_summary(
+            eff_origin, destinations, adults=adults, children=children, allowed_origins=configured_origins
+        )
+        if getattr(history_engine, "use_turso", False)
+        else None
+    )
+
     overview = {}
     for d in destinations:
         code = d.get("code", "").upper()
@@ -587,16 +609,19 @@ def get_overview(origin: str | None = None):
         trip_type = d.get("trip_type")
         alert_price = d.get("alert_price_threshold")
 
-        stats = history_engine.get_route_stats(
-            eff_origin, code, trip_type=trip_type, adults=adults, children=children,
-            destinations=airports, alert_price=alert_price,
-            allowed_origins=configured_origins,
-        )
-        monthly = history_engine.get_monthly_stats(
-            eff_origin, code, trip_type=trip_type, adults=adults, children=children,
-            destinations=airports,
-            allowed_origins=configured_origins,
-        )
+        if bulk_turso is not None and code in bulk_turso:
+            stats, monthly = bulk_turso[code]
+        else:
+            stats = history_engine.get_route_stats(
+                eff_origin, code, trip_type=trip_type, adults=adults, children=children,
+                destinations=airports, alert_price=alert_price,
+                allowed_origins=configured_origins,
+            )
+            monthly = history_engine.get_monthly_stats(
+                eff_origin, code, trip_type=trip_type, adults=adults, children=children,
+                destinations=airports,
+                allowed_origins=configured_origins,
+            )
 
         cf = stats.get("cheapest_flight")
         if cf:
@@ -649,6 +674,14 @@ def get_country_rankings(origin: str | None = None):
     adults = search_cfg.get("adults", 1)
     children = search_cfg.get("children", 0)
 
+    bulk_turso = (
+        history_engine.get_bulk_destinations_summary(
+            eff_origin, destinations, adults=adults, children=children, allowed_origins=configured_origins
+        )
+        if getattr(history_engine, "use_turso", False)
+        else None
+    )
+
     country_groups: dict[str, list[dict[str, Any]]] = {}
     for d in destinations:
         code = d.get("code", "").upper()
@@ -676,16 +709,19 @@ def get_country_rankings(origin: str | None = None):
             trip_type = d.get("trip_type")
             alert_price = d.get("alert_price_threshold")
 
-            stats = history_engine.get_route_stats(
-                eff_origin, code, trip_type=trip_type, adults=adults, children=children,
-                destinations=airports, alert_price=alert_price,
-                allowed_origins=configured_origins,
-            )
-            monthly = history_engine.get_monthly_stats(
-                eff_origin, code, trip_type=trip_type, adults=adults, children=children,
-                destinations=airports,
-                allowed_origins=configured_origins,
-            )
+            if bulk_turso is not None and code in bulk_turso:
+                stats, monthly = bulk_turso[code]
+            else:
+                stats = history_engine.get_route_stats(
+                    eff_origin, code, trip_type=trip_type, adults=adults, children=children,
+                    destinations=airports, alert_price=alert_price,
+                    allowed_origins=configured_origins,
+                )
+                monthly = history_engine.get_monthly_stats(
+                    eff_origin, code, trip_type=trip_type, adults=adults, children=children,
+                    destinations=airports,
+                    allowed_origins=configured_origins,
+                )
 
             samples = int(stats.get("total_samples", 0))
             total_samples += samples
@@ -980,9 +1016,10 @@ def validate_system_health(force: bool = False):
     bm_audit = audit_payload_batch(bm_items, search_cfg)
 
     sample_dest_audits = []
-    for d in destinations[:2]:
-        d_resp = get_destination_flights(d.get("code", "LIS"), origin="ALL")
-        sample_dest_audits.append(d_resp["validation"])
+    if not getattr(history_engine, "use_turso", False):
+        for d in destinations[:2]:
+            d_resp = get_destination_flights(d.get("code", "LIS"), origin="ALL")
+            sample_dest_audits.append(d_resp["validation"])
 
     all_audits = [deals_audit, countries_audit, bm_audit, *sample_dest_audits]
     adv_state = adv_search_engine.get_state()

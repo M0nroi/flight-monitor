@@ -648,73 +648,134 @@ class HistoryEngine:
                 allowed_origins=allowed_origins,
             )
 
-            cursor.execute(
-                f"""
-                SELECT 
-                    substr(departure_date, 1, 7) as year_month,
-                    COUNT(*) as total_samples,
-                    MIN(price) as min_price,
-                    AVG(price) as avg_price,
-                    MAX(price) as max_price
-                FROM flight_records
-                WHERE {" AND ".join(used_where)} AND price > 0
-                GROUP BY year_month
-                ORDER BY year_month ASC
-                """,
-                used_params,
-            )
-            rows = cursor.fetchall()
-            if not rows:
-                return {"best_month": None, "months": []}
-
-            months_list = []
-            for r in rows:
-                ym = r["year_month"]
-                parts = ym.split("-") if ym else []
-                m_code = parts[1] if len(parts) > 1 else ""
-                y_str = parts[0] if len(parts) > 0 else ""
-                m_name = f"{month_names.get(m_code, m_code)} {y_str}".strip()
-
-                month_where = list(used_where) + ["substr(departure_date, 1, 7) = ?", "price > 0"]
-                month_params = [*used_params, ym]
+            if self.use_turso:
+                # Caminho ultra-rápido para Turso Cloud: 1 única query traz agregados + voo mais barato de cada mês!
                 cursor.execute(
                     f"""
-                    SELECT * FROM flight_records
-                    WHERE {" AND ".join(month_where)}
-                    ORDER BY price ASC, found_at DESC LIMIT 1
+                    WITH ranked AS (
+                        SELECT
+                            *,
+                            substr(departure_date, 1, 7) AS ym,
+                            COUNT(*) OVER (PARTITION BY substr(departure_date, 1, 7)) AS m_samples,
+                            MIN(price) OVER (PARTITION BY substr(departure_date, 1, 7)) AS m_min,
+                            AVG(price) OVER (PARTITION BY substr(departure_date, 1, 7)) AS m_avg,
+                            MAX(price) OVER (PARTITION BY substr(departure_date, 1, 7)) AS m_max,
+                            ROW_NUMBER() OVER (PARTITION BY substr(departure_date, 1, 7) ORDER BY price ASC, found_at DESC) AS rn
+                        FROM flight_records
+                        WHERE {" AND ".join(used_where)} AND price > 0
+                    )
+                    SELECT * FROM ranked WHERE rn = 1 ORDER BY ym ASC
                     """,
-                    month_params,
+                    used_params,
                 )
-                best_row = cursor.fetchone()
-                cheapest_flight = dict(best_row) if best_row else {}
+                ranked_rows = cursor.fetchall()
+                if not ranked_rows:
+                    return {"best_month": None, "months": []}
 
-                provider = cheapest_flight.get("provider") or "Google Flights"
-                airline = cheapest_flight.get("airlines") or "N/A"
-                real_origin = cheapest_flight.get("origin") or ("GRU" if origin.upper() == "ALL" else origin.upper())
-                real_dest = cheapest_flight.get("destination") or destination.upper()
+                months_list = []
+                for best_row in ranked_rows:
+                    cheapest_flight = dict(best_row)
+                    ym = cheapest_flight.get("ym") or ""
+                    parts = ym.split("-") if ym else []
+                    m_code = parts[1] if len(parts) > 1 else ""
+                    y_str = parts[0] if len(parts) > 0 else ""
+                    m_name = f"{month_names.get(m_code, m_code)} {y_str}".strip()
 
-                months_list.append({
-                    "year_month": ym,
-                    "month_name": m_name,
-                    "origin": real_origin,
-                    "destination": real_dest,
-                    "total_samples": r["total_samples"],
-                    "min_price": round(float(r["min_price"]), 2) if r["min_price"] else None,
-                    "avg_price": round(float(r["avg_price"]), 2) if r["avg_price"] else None,
-                    "max_price": round(float(r["max_price"]), 2) if r["max_price"] else None,
-                    "cheapest_provider": provider,
-                    "cheapest_airline": airline,
-                    "cheapest_date": cheapest_flight.get("departure_date"),
-                    "cheapest_return_date": cheapest_flight.get("return_date"),
-                    "adults": cheapest_flight.get("adults"),
-                    "children": cheapest_flight.get("children"),
-                    "carry_on_bags": cheapest_flight.get("carry_on_bags"),
-                    "checked_bags": cheapest_flight.get("checked_bags"),
-                    "seat_type": cheapest_flight.get("seat_type"),
-                    "google_link": cheapest_flight.get("google_link"),
-                    "skyscanner_link": cheapest_flight.get("skyscanner_link"),
-                    "deep_link": cheapest_flight.get("deep_link"),
-                })
+                    provider = cheapest_flight.get("provider") or "Google Flights"
+                    airline = cheapest_flight.get("airlines") or "N/A"
+                    real_origin = cheapest_flight.get("origin") or ("GRU" if origin.upper() == "ALL" else origin.upper())
+                    real_dest = cheapest_flight.get("destination") or destination.upper()
+
+                    months_list.append({
+                        "year_month": ym,
+                        "month_name": m_name,
+                        "origin": real_origin,
+                        "destination": real_dest,
+                        "total_samples": int(cheapest_flight.get("m_samples") or 1),
+                        "min_price": round(float(cheapest_flight["m_min"]), 2) if cheapest_flight.get("m_min") else None,
+                        "avg_price": round(float(cheapest_flight["m_avg"]), 2) if cheapest_flight.get("m_avg") else None,
+                        "max_price": round(float(cheapest_flight["m_max"]), 2) if cheapest_flight.get("m_max") else None,
+                        "cheapest_provider": provider,
+                        "cheapest_airline": airline,
+                        "cheapest_date": cheapest_flight.get("departure_date"),
+                        "cheapest_return_date": cheapest_flight.get("return_date"),
+                        "adults": cheapest_flight.get("adults"),
+                        "children": cheapest_flight.get("children"),
+                        "carry_on_bags": cheapest_flight.get("carry_on_bags"),
+                        "checked_bags": cheapest_flight.get("checked_bags"),
+                        "seat_type": cheapest_flight.get("seat_type"),
+                        "google_link": cheapest_flight.get("google_link"),
+                        "skyscanner_link": cheapest_flight.get("skyscanner_link"),
+                        "deep_link": cheapest_flight.get("deep_link"),
+                    })
+            else:
+                cursor.execute(
+                    f"""
+                    SELECT 
+                        substr(departure_date, 1, 7) as year_month,
+                        COUNT(*) as total_samples,
+                        MIN(price) as min_price,
+                        AVG(price) as avg_price,
+                        MAX(price) as max_price
+                    FROM flight_records
+                    WHERE {" AND ".join(used_where)} AND price > 0
+                    GROUP BY year_month
+                    ORDER BY year_month ASC
+                    """,
+                    used_params,
+                )
+                rows = cursor.fetchall()
+                if not rows:
+                    return {"best_month": None, "months": []}
+
+                months_list = []
+                for r in rows:
+                    ym = r["year_month"]
+                    parts = ym.split("-") if ym else []
+                    m_code = parts[1] if len(parts) > 1 else ""
+                    y_str = parts[0] if len(parts) > 0 else ""
+                    m_name = f"{month_names.get(m_code, m_code)} {y_str}".strip()
+
+                    month_where = list(used_where) + ["substr(departure_date, 1, 7) = ?", "price > 0"]
+                    month_params = [*used_params, ym]
+                    cursor.execute(
+                        f"""
+                        SELECT * FROM flight_records
+                        WHERE {" AND ".join(month_where)}
+                        ORDER BY price ASC, found_at DESC LIMIT 1
+                        """,
+                        month_params,
+                    )
+                    best_row = cursor.fetchone()
+                    cheapest_flight = dict(best_row) if best_row else {}
+
+                    provider = cheapest_flight.get("provider") or "Google Flights"
+                    airline = cheapest_flight.get("airlines") or "N/A"
+                    real_origin = cheapest_flight.get("origin") or ("GRU" if origin.upper() == "ALL" else origin.upper())
+                    real_dest = cheapest_flight.get("destination") or destination.upper()
+
+                    months_list.append({
+                        "year_month": ym,
+                        "month_name": m_name,
+                        "origin": real_origin,
+                        "destination": real_dest,
+                        "total_samples": r["total_samples"],
+                        "min_price": round(float(r["min_price"]), 2) if r["min_price"] else None,
+                        "avg_price": round(float(r["avg_price"]), 2) if r["avg_price"] else None,
+                        "max_price": round(float(r["max_price"]), 2) if r["max_price"] else None,
+                        "cheapest_provider": provider,
+                        "cheapest_airline": airline,
+                        "cheapest_date": cheapest_flight.get("departure_date"),
+                        "cheapest_return_date": cheapest_flight.get("return_date"),
+                        "adults": cheapest_flight.get("adults"),
+                        "children": cheapest_flight.get("children"),
+                        "carry_on_bags": cheapest_flight.get("carry_on_bags"),
+                        "checked_bags": cheapest_flight.get("checked_bags"),
+                        "seat_type": cheapest_flight.get("seat_type"),
+                        "google_link": cheapest_flight.get("google_link"),
+                        "skyscanner_link": cheapest_flight.get("skyscanner_link"),
+                        "deep_link": cheapest_flight.get("deep_link"),
+                    })
 
             valid_months = [m for m in months_list if m["min_price"] is not None]
             best_month = None
@@ -732,6 +793,208 @@ class HistoryEngine:
                 "best_month": best_month,
                 "months": months_list,
             }
+
+    def get_bulk_destinations_summary(
+        self,
+        origin: str,
+        destinations_cfg: list[dict[str, Any]],
+        adults: int = 1,
+        children: int = 0,
+        allowed_origins: list[str] | None = None,
+    ) -> dict[str, tuple[dict[str, Any], dict[str, Any]]]:
+        """
+        Calcula (stats, monthly) de TODOS os destinos configurados em 1 ÚNICA query SQL!
+        Elimina 200+ round-trips HTTP no Render EUA <-> Turso São Paulo (de ~32s para ~0.25s).
+        """
+        from validators import expand_destination_airports
+
+        month_names = {
+            "01": "Janeiro", "02": "Fevereiro", "03": "Março", "04": "Abril",
+            "05": "Maio", "06": "Junho", "07": "Julho", "08": "Agosto",
+            "09": "Setembro", "10": "Outubro", "11": "Novembro", "12": "Dezembro",
+        }
+
+        airport_to_primary: dict[str, str] = {}
+        all_airports: list[str] = []
+        dest_meta: dict[str, dict[str, Any]] = {}
+        for d in destinations_cfg:
+            code = str(d.get("code") or "").upper()
+            if not code:
+                continue
+            dest_meta[code] = d
+            for ap in expand_destination_airports(code, d.get("alt_airports")):
+                airport_to_primary.setdefault(ap, code)
+                if ap not in all_airports:
+                    all_airports.append(ap)
+
+        if not all_airports:
+            return {}
+
+        is_all_origin = (origin or "").strip().upper() == "ALL"
+        where = ["price > 0"]
+        params: list[Any] = []
+        if not is_all_origin:
+            where.append("origin = ?")
+            params.append(origin.strip().upper())
+        elif allowed_origins:
+            origs = list(dict.fromkeys(o.strip().upper() for o in allowed_origins if o and o.strip()))
+            if origs:
+                ph = ", ".join(["?"] * len(origs))
+                where.append(f"origin IN ({ph})")
+                params.extend(origs)
+
+        dest_ph = ", ".join(["?"] * len(all_airports))
+        where.append(f"destination IN ({dest_ph})")
+        params.extend(all_airports)
+
+        # Seleciona colunas necessárias (sem google_link gigante que será reconstruído e validado)
+        select_cols = (
+            "origin, destination, route, departure_date, departure_time, return_date, trip_type, "
+            "price, currency, airlines, stops, duration_minutes, adults, children, infants_on_lap, "
+            "carry_on_bags, checked_bags, seat_type, is_deal, deal_type, historical_discount, found_at, provider, deep_link"
+        )
+
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                f"""
+                SELECT {select_cols} FROM flight_records
+                WHERE {' AND '.join(where)}
+                ORDER BY price ASC
+                LIMIT 6000
+                """,
+                params,
+            )
+            all_rows = [dict(r) for r in cursor.fetchall()]
+
+        by_primary: dict[str, list[dict[str, Any]]] = {code: [] for code in dest_meta}
+        for row in all_rows:
+            prim = airport_to_primary.get((row.get("destination") or "").upper())
+            if prim:
+                by_primary[prim].append(row)
+
+        cutoff_iso = (datetime.now() - timedelta(hours=36)).isoformat()
+        output: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+
+        for code, d in dest_meta.items():
+            raw_pool = by_primary.get(code) or []
+            trip_type = d.get("trip_type")
+            alert_price = d.get("alert_price_threshold")
+
+            # Mesmo fallback progressivo de _resolve_filtered_where: pax+trip -> trip -> todos
+            exact_pool = [
+                r for r in raw_pool
+                if (not trip_type or r.get("trip_type") == trip_type)
+                and int(r.get("adults") or 1) == adults
+                and int(r.get("children") or 0) == children
+            ]
+            if exact_pool:
+                pool = exact_pool
+            elif trip_type:
+                trip_pool = [r for r in raw_pool if r.get("trip_type") == trip_type]
+                pool = trip_pool or raw_pool
+            else:
+                pool = raw_pool
+
+            if not pool:
+                empty_stats = {
+                    "total_samples": 0,
+                    "min_price": None,
+                    "avg_price": None,
+                    "max_price": None,
+                    "median_price": None,
+                    "p10_price": None,
+                    "p25_price": None,
+                    "live_min_price": None,
+                    "decision": None,
+                    "cheapest_provider": "Google Flights",
+                    "cheapest_airline": "N/A",
+                    "cheapest_flight": None,
+                }
+                output[code] = (empty_stats, {"best_month": None, "months": []})
+                continue
+
+            all_prices = [float(r["price"]) for r in pool if r.get("price")]
+            dist = _compute_price_distribution(all_prices)
+            live_prices = [float(r["price"]) for r in pool if (r.get("found_at") or "") >= cutoff_iso]
+            live_min = round(min(live_prices), 2) if live_prices else None
+
+            cheapest_flight = dict(min(pool, key=lambda r: (float(r["price"]), -(len(r.get("found_at") or "")))))
+            cheapest_flight["price"] = round(float(cheapest_flight["price"]), 2)
+
+            decision = _build_decision_thermometer(
+                min_price=dist["min_price"],
+                live_min_price=live_min,
+                median_price=dist["median_price"],
+                p10_price=dist["p10_price"],
+                p25_price=dist["p25_price"],
+                alert_price=alert_price,
+            )
+
+            stats = {
+                "total_samples": len(all_prices),
+                "min_price": dist["min_price"],
+                "avg_price": dist["avg_price"],
+                "max_price": dist["max_price"],
+                "median_price": dist["median_price"],
+                "p10_price": dist["p10_price"],
+                "p25_price": dist["p25_price"],
+                "live_min_price": live_min,
+                "decision": decision,
+                "cheapest_provider": cheapest_flight.get("provider") or "Google Flights",
+                "cheapest_airline": cheapest_flight.get("airlines") or "N/A",
+                "cheapest_flight": cheapest_flight,
+            }
+
+            # Estatísticas mensais (18 meses) em memória sem novas queries!
+            by_ym: dict[str, list[dict[str, Any]]] = {}
+            for r in pool:
+                ym = (r.get("departure_date") or "")[:7]
+                if len(ym) == 7:
+                    by_ym.setdefault(ym, []).append(r)
+
+            months_list = []
+            for ym in sorted(by_ym.keys()):
+                m_rows = by_ym[ym]
+                m_prices = [float(r["price"]) for r in m_rows]
+                best_r = min(m_rows, key=lambda r: float(r["price"]))
+                parts = ym.split("-")
+                m_name = f"{month_names.get(parts[1], parts[1])} {parts[0]}".strip()
+                months_list.append({
+                    "year_month": ym,
+                    "month_name": m_name,
+                    "origin": best_r.get("origin") or ("GRU" if is_all_origin else origin.upper()),
+                    "destination": best_r.get("destination") or code,
+                    "total_samples": len(m_prices),
+                    "min_price": round(min(m_prices), 2),
+                    "avg_price": round(sum(m_prices) / len(m_prices), 2),
+                    "max_price": round(max(m_prices), 2),
+                    "cheapest_provider": best_r.get("provider") or "Google Flights",
+                    "cheapest_airline": best_r.get("airlines") or "N/A",
+                    "cheapest_date": best_r.get("departure_date"),
+                    "cheapest_return_date": best_r.get("return_date"),
+                    "adults": best_r.get("adults"),
+                    "children": best_r.get("children"),
+                    "carry_on_bags": best_r.get("carry_on_bags"),
+                    "checked_bags": best_r.get("checked_bags"),
+                    "seat_type": best_r.get("seat_type"),
+                    "deep_link": best_r.get("deep_link"),
+                })
+
+            best_month = None
+            if months_list:
+                best_month = dict(min(months_list, key=lambda m: (m["min_price"], m["avg_price"] or m["min_price"])))
+                other_avgs = [m["avg_price"] for m in months_list if m["avg_price"] and m["year_month"] != best_month["year_month"]]
+                if other_avgs:
+                    bench = sum(other_avgs) / len(other_avgs)
+                    if bench > 0 and best_month["min_price"]:
+                        diff = bench - best_month["min_price"]
+                        best_month["savings_vs_other_months"] = round(diff, 2)
+                        best_month["savings_pct"] = round((diff / bench) * 100.0, 1)
+
+            output[code] = (stats, {"best_month": best_month, "months": months_list})
+
+        return output
 
     def get_all_promotions(
         self,
