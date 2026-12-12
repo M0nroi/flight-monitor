@@ -1,0 +1,1731 @@
+"""
+Servidor Web e API do Dashboard de Promoções de Voos (FastAPI).
+Fornece API validada para o frontend React + shadcn/ui, cálculo de Smart Score,
+Termômetro de Decisão, Ranking por País, Multi-Origem (GRU/VCP), Aeroportos Metropolitanos,
+Auto-Pilot em background e Auditoria de Dados em tempo real.
+"""
+from datetime import datetime
+import json
+import logging
+import os
+import re
+import threading
+import time
+from typing import Any
+
+from fastapi import BackgroundTasks, FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+import uvicorn
+
+from advanced_search import AdvancedSearchEngine, AdvancedSearchRequest
+from history import HistoryEngine
+from notifiers import TelegramNotifier, WhatsAppNotifier
+from providers import GoogleFlightsProvider, KiwiProvider
+from scanner import FlightScanner
+from smart_routing import SmartRoutingEngine, normalize_smart_routing_config
+from validators import (
+    METROPOLITAN_AIRPORTS,
+    audit_payload_batch,
+    compute_smart_score,
+    expand_destination_airports,
+    validate_and_enrich_flight,
+)
+
+IATA_CODE_RE = re.compile(r"^[A-Z]{3}$")
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+logger = logging.getLogger("FlyDealServer")
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.environ.get("FLIGHT_MONITOR_CONFIG_PATH", os.path.join(BASE_DIR, "config.json"))
+TEMPLATES_PATH = os.path.join(BASE_DIR, "templates", "index.html")
+STATIC_DIR = os.path.join(BASE_DIR, "static")
+STATIC_INDEX_PATH = os.path.join(STATIC_DIR, "index.html")
+STATIC_ASSETS_DIR = os.path.join(STATIC_DIR, "assets")
+
+app = FastAPI(title="FlyDeal Intelligence • Motor de Promoções de Voos")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+if os.path.isdir(STATIC_ASSETS_DIR):
+    app.mount("/assets", StaticFiles(directory=STATIC_ASSETS_DIR), name="assets")
+
+history_engine = HistoryEngine()
+flight_provider = GoogleFlightsProvider()
+kiwi_provider = KiwiProvider()
+smart_router = SmartRoutingEngine(
+    flight_provider=flight_provider,
+    kiwi_provider=kiwi_provider,
+    history_engine=history_engine,
+)
+scanner = FlightScanner(
+    providers=[flight_provider, kiwi_provider],
+    history_engine=history_engine,
+    max_workers=3,
+    request_delay=0.3,
+)
+adv_search_engine = AdvancedSearchEngine(
+    flight_provider=flight_provider,
+    kiwi_provider=kiwi_provider,
+    history_engine=history_engine,
+    smart_router=smart_router,
+)
+
+scan_state: dict[str, Any] = {
+    "is_running": False,
+    "current_destination": "",
+    "completed": 0,
+    "total": 0,
+    "progress": 0.0,
+    "last_run": None,
+    "error": None,
+}
+scan_lock = threading.Lock()
+scan_cancel_event = threading.Event()
+
+recommendation_state: dict[str, Any] = {
+    "is_running": False,
+    "current_destination": "",
+    "completed": 0,
+    "total": 0,
+    "progress": 0.0,
+    "last_run": None,
+    "error": None,
+}
+recommendation_lock = threading.Lock()
+recommendation_cancel_event = threading.Event()
+
+monitor_state: dict[str, Any] = {
+    "enabled": False,
+    "interval_minutes": 60,
+    "last_auto_trigger": None,
+}
+monitor_stop_event = threading.Event()
+
+
+def load_config() -> dict[str, Any]:
+    cfg: dict[str, Any] = {}
+    if getattr(history_engine, "use_turso", False):
+        remote_cfg = history_engine.get_setting("config")
+        if isinstance(remote_cfg, dict) and remote_cfg.get("search"):
+            cfg = remote_cfg
+
+    if not cfg and os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+        except Exception as e:
+            logger.error(f"Erro ao carregar {CONFIG_PATH}: {e}")
+        if cfg and getattr(history_engine, "use_turso", False):
+            history_engine.set_setting("config", cfg)
+
+    search_cfg = cfg.setdefault("search", {})
+    search_cfg["smart_routing"] = normalize_smart_routing_config(search_cfg.get("smart_routing"))
+    return cfg
+
+
+def save_config(cfg: dict[str, Any]) -> None:
+    search_cfg = cfg.setdefault("search", {})
+    search_cfg["smart_routing"] = normalize_smart_routing_config(search_cfg.get("smart_routing"))
+    try:
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2, ensure_ascii=False)
+    except Exception as exc:
+        logger.warning(f"Aviso ao gravar {CONFIG_PATH} em disco: {exc}")
+    if getattr(history_engine, "use_turso", False):
+        history_engine.set_setting("config", cfg)
+
+
+def _get_all_active_airport_codes(destinations: list[dict[str, Any]]) -> list[str]:
+    """Coleta todos os códigos IATA principais e alternativos ativos no config."""
+    codes: list[str] = []
+    for d in destinations:
+        for airport in expand_destination_airports(d.get("code", ""), d.get("alt_airports")):
+            if airport not in codes:
+                codes.append(airport)
+    return codes
+
+
+def _get_configured_origins(search_cfg: dict[str, Any]) -> list[str]:
+    """Retorna a lista normalizada e única de origens ativas configuradas pelo usuário."""
+    raw = search_cfg.get("origins") or [search_cfg.get("origin", "GRU")]
+    cleaned = list(dict.fromkeys(o.strip().upper() for o in raw if isinstance(o, str) and o.strip()))
+    return cleaned or ["GRU"]
+
+
+def run_full_scan_sync():
+    """Executa a varredura de todos os destinos configurados (multi-origem e alt_airports) em background."""
+    global scan_state
+    with scan_lock:
+        if scan_state["is_running"]:
+            return
+        scan_state["is_running"] = True
+        scan_state["error"] = None
+        scan_state["progress"] = 0.0
+        scan_state["completed"] = 0
+
+    cfg = load_config()
+    kiwi_key = cfg.get("providers", {}).get("kiwi_api_key", "").strip()
+    kiwi_provider.api_key = kiwi_key
+    search_cfg = cfg.get("search", {})
+    destinations = search_cfg.get("destinations", [])
+    dep_start = search_cfg.get("departure_start_date")
+    dep_end = search_cfg.get("departure_end_date")
+    adults = search_cfg.get("adults", 1)
+    children = search_cfg.get("children", 0)
+    infants_on_lap = search_cfg.get("infants_on_lap", 0)
+    carry_on_bags = search_cfg.get("carry_on_bags", 0)
+    checked_bags = search_cfg.get("checked_bags", 0)
+    seat_type = search_cfg.get("seat_type", "economy")
+    max_stops = search_cfg.get("max_stops")
+    currency = search_cfg.get("currency", "BRL")
+    min_discount_pct = search_cfg.get("min_discount_percent_deal", 15.0)
+
+    notifiers = []
+    tg_cfg = cfg.get("notifications", {}).get("telegram", {})
+    if tg_cfg.get("enabled", False):
+        notifiers.append(TelegramNotifier(bot_token=tg_cfg.get("bot_token"), chat_id=tg_cfg.get("chat_id")))
+
+    wa_cfg = cfg.get("notifications", {}).get("whatsapp", {})
+    if wa_cfg.get("enabled", False):
+        notifiers.append(
+            WhatsAppNotifier(
+                webhook_url=wa_cfg.get("webhook_url"),
+                api_token=wa_cfg.get("api_token"),
+                phone_number=wa_cfg.get("phone_number"),
+            )
+        )
+
+    origins = search_cfg.get("origins") or [search_cfg.get("origin", "GRU")]
+    scan_cancel_event.clear()
+    try:
+        total_steps = max(1, len(origins) * len(destinations))
+        step_idx = 0
+        for cur_orig in origins:
+            if scan_cancel_event.is_set():
+                break
+            for dest_item in destinations:
+                if scan_cancel_event.is_set():
+                    logger.info("Varredura principal interrompida pelo usuário.")
+                    scan_state["error"] = "Interrompido pelo usuário"
+                    break
+
+                step_idx += 1
+                dest_code = dest_item.get("code")
+                dest_name = dest_item.get("name", dest_code)
+                alt_airports = dest_item.get("alt_airports")
+                trip_type = dest_item.get("trip_type", search_cfg.get("default_trip_type", "round-trip"))
+                min_stay = dest_item.get("min_stay_days", search_cfg.get("default_min_stay_days", 7))
+                max_stay = dest_item.get("max_stay_days", search_cfg.get("default_max_stay_days", 12))
+                alert_price = dest_item.get("alert_price_threshold")
+
+                scan_state["current_destination"] = f"{cur_orig} -> {dest_code} ({dest_name})"
+
+                def progress_callback(current, total, s_idx=step_idx):
+                    overall_progress = ((s_idx - 1) / total_steps) + (current / max(1, total)) * (1 / total_steps)
+                    scan_state["completed"] = current
+                    scan_state["total"] = total
+                    scan_state["progress"] = min(1.0, overall_progress)
+
+                logger.info(f"Iniciando scan para {cur_orig} -> {dest_code} ({trip_type})...")
+                offers = scanner.scan(
+                    origin=cur_orig,
+                    destination=dest_code,
+                    trip_type=trip_type,
+                    dep_start=dep_start,
+                    dep_end=dep_end,
+                    min_stay_days=min_stay,
+                    max_stay_days=max_stay,
+                    adults=adults,
+                    children=children,
+                    infants_on_lap=infants_on_lap,
+                    carry_on_bags=carry_on_bags,
+                    checked_bags=checked_bags,
+                    currency=currency,
+                    seat_type=seat_type,
+                    max_stops=max_stops,
+                    alert_price=alert_price,
+                    min_discount_pct=min_discount_pct,
+                    show_progress=False,
+                    progress_callback=progress_callback,
+                    cancel_event=scan_cancel_event,
+                    alt_airports=alt_airports,
+                )
+
+                if scan_cancel_event.is_set():
+                    logger.info("Varredura interrompida durante o destino.")
+                    scan_state["error"] = "Interrompido pelo usuário"
+                    break
+
+                for offer in offers:
+                    if offer.is_deal:
+                        for notifier in notifiers:
+                            if notifier.is_configured:
+                                notifier.send_alert(offer, alert_price=alert_price)
+
+    except Exception as exc:
+        logger.error(f"Erro durante varredura: {exc}", exc_info=True)
+        scan_state["error"] = str(exc)
+    finally:
+        scan_state["is_running"] = False
+        was_cancelled = scan_cancel_event.is_set()
+        scan_state["progress"] = 1.0 if not was_cancelled else scan_state.get("progress", 0.0)
+        status_suffix = " (Interrompido)" if was_cancelled else ""
+        scan_state["last_run"] = datetime.now().strftime("%d/%m/%Y %H:%M:%S") + status_suffix
+        logger.info(f"Varredura concluída{status_suffix}.")
+
+
+def _autopilot_loop():
+    """Daemon leve em background que aciona varredura periódica quando Auto-Pilot estiver ativo."""
+    # Aguarda estabilização inicial após startup antes de checar disparo automático
+    monitor_stop_event.wait(20.0)
+    last_trigger_ts = 0.0
+    while not monitor_stop_event.is_set():
+        try:
+            cfg = load_config()
+            mon = cfg.get("monitoring", {})
+            enabled = bool(mon.get("enabled", False))
+            interval_min = max(5, int(mon.get("interval_minutes", 60) or 60))
+            monitor_state["enabled"] = enabled
+            monitor_state["interval_minutes"] = interval_min
+
+            if enabled and not scan_state["is_running"] and not recommendation_state["is_running"]:
+                now = time.time()
+                if now - last_trigger_ts >= interval_min * 60:
+                    last_trigger_ts = now
+                    monitor_state["last_auto_trigger"] = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+                    logger.info("[Auto-Pilot] Disparando varredura automática programada...")
+                    threading.Thread(target=run_full_scan_sync, daemon=True).start()
+        except Exception as exc:
+            logger.debug(f"[Auto-Pilot] Aviso no loop: {exc}")
+        monitor_stop_event.wait(30.0)
+
+
+@app.on_event("startup")
+def _on_startup():
+    if os.path.isdir(STATIC_ASSETS_DIR):
+        has_assets = any(r.path == "/assets" for r in app.routes)
+        if not has_assets:
+            app.mount("/assets", StaticFiles(directory=STATIC_ASSETS_DIR), name="assets")
+    cfg = load_config()
+    mon = cfg.get("monitoring", {})
+    monitor_state["enabled"] = bool(mon.get("enabled", False))
+    monitor_state["interval_minutes"] = int(mon.get("interval_minutes", 60) or 60)
+    threading.Thread(target=_autopilot_loop, daemon=True).start()
+
+
+@app.get("/healthz")
+async def healthcheck():
+    """Healthcheck leve para deploy cloud (Hugging Face Spaces / Render) e Keep-Alive."""
+    return {
+        "status": "ok",
+        "service": "flydeal-intelligence",
+        "storage": "turso-cloud" if getattr(history_engine, "use_turso", False) else "sqlite-local",
+        "timestamp": datetime.now().isoformat(),
+    }
+
+
+@app.get("/", response_class=HTMLResponse)
+async def serve_dashboard():
+    """Entrega o frontend React + shadcn/ui compilado (ou fallback legado caso ausente)."""
+    if os.path.exists(STATIC_INDEX_PATH):
+        with open(STATIC_INDEX_PATH, "r", encoding="utf-8") as f:
+            return HTMLResponse(content=f.read())
+    if os.path.exists(TEMPLATES_PATH):
+        with open(TEMPLATES_PATH, "r", encoding="utf-8") as f:
+            return HTMLResponse(content=f.read())
+    return HTMLResponse("<h1>Interface não encontrada</h1>", status_code=404)
+
+
+@app.get("/api/config")
+async def get_config():
+    """Retorna os parâmetros de configuração."""
+    return load_config()
+
+
+@app.post("/api/config")
+async def update_config(cfg: dict[str, Any]):
+    """Atualiza as configurações e destinos."""
+    save_config(cfg)
+    mon = cfg.get("monitoring", {})
+    monitor_state["enabled"] = bool(mon.get("enabled", False))
+    monitor_state["interval_minutes"] = int(mon.get("interval_minutes", 60) or 60)
+    return {"status": "ok", "message": "Configurações salvas com sucesso!"}
+
+
+@app.get("/api/monitor/status")
+async def get_monitor_status():
+    """Retorna o estado atual do Auto-Pilot."""
+    return monitor_state
+
+
+@app.post("/api/monitor/toggle")
+async def toggle_monitor(enabled: bool | None = None, interval_minutes: int | None = None):
+    """Ativa ou desativa o monitoramento contínuo (Auto-Pilot) persistindo no config.json."""
+    cfg = load_config()
+    mon = cfg.setdefault("monitoring", {})
+    new_state = (not bool(mon.get("enabled", False))) if enabled is None else bool(enabled)
+    mon["enabled"] = new_state
+    if interval_minutes is not None and interval_minutes >= 5:
+        mon["interval_minutes"] = int(interval_minutes)
+    save_config(cfg)
+
+    monitor_state["enabled"] = new_state
+    monitor_state["interval_minutes"] = int(mon.get("interval_minutes", 60) or 60)
+    return {"status": "ok", **monitor_state}
+
+
+def enrich_flight_links(
+    f: dict[str, Any],
+    search_cfg: dict[str, Any],
+    fallback_dest: str = "",
+    fallback_origin: str = "",
+) -> dict[str, Any]:
+    """Wrapper seguro que aplica validação estrita e geração de links via validators.py."""
+    enriched, _ = validate_and_enrich_flight(
+        f,
+        search_cfg,
+        fallback_dest=fallback_dest,
+        fallback_origin=fallback_origin,
+    )
+    return enriched
+
+
+COUNTRY_FLAGS = {
+    "Brasil": "🇧🇷",
+    "Portugal": "🇵🇹",
+    "Espanha": "🇪🇸",
+    "Itália": "🇮🇹",
+    "França": "🇫🇷",
+    "Estados Unidos": "🇺🇸",
+    "Reino Unido": "🇬🇧",
+    "Alemanha": "🇩🇪",
+    "Holanda": "🇳🇱",
+    "Suíça": "🇨🇭",
+    "Irlanda": "🇮🇪",
+    "Bélgica": "🇧🇪",
+    "Argentina": "🇦🇷",
+    "Chile": "🇨🇱",
+    "Uruguai": "🇺🇾",
+    "Peru": "🇵🇪",
+    "Colômbia": "🇨🇴",
+    "México": "🇲🇽",
+    "Canadá": "🇨🇦",
+    "Grécia": "🇬🇷",
+    "Turquia": "🇹🇷",
+    "Emirados Árabes": "🇦🇪",
+    "Catar": "🇶🇦",
+    "Japão": "🇯🇵",
+}
+
+
+def resolve_country(code: str, name: str) -> tuple[str, str]:
+    code_upper = code.upper()
+    code_to_country = {
+        "GRU": "Brasil", "VCP": "Brasil", "CGH": "Brasil", "GIG": "Brasil", "SDU": "Brasil",
+        "BSB": "Brasil", "CNF": "Brasil", "REC": "Brasil", "SSA": "Brasil", "FOR": "Brasil",
+        "POA": "Brasil", "CWB": "Brasil", "FLN": "Brasil", "BEL": "Brasil", "MAO": "Brasil",
+        "NAT": "Brasil", "MCZ": "Brasil", "GYN": "Brasil", "VIX": "Brasil",
+        "LIS": "Portugal", "OPO": "Portugal", "FAO": "Portugal",
+        "MAD": "Espanha", "BCN": "Espanha", "SVQ": "Espanha", "AGP": "Espanha",
+        "FCO": "Itália", "CIA": "Itália", "MXP": "Itália", "LIN": "Itália", "VCE": "Itália", "NAP": "Itália",
+        "CDG": "França", "ORY": "França",
+        "MIA": "Estados Unidos", "MCO": "Estados Unidos", "FLL": "Estados Unidos",
+        "JFK": "Estados Unidos", "EWR": "Estados Unidos", "BOS": "Estados Unidos",
+        "ORD": "Estados Unidos", "LAX": "Estados Unidos", "LAS": "Estados Unidos", "SFO": "Estados Unidos",
+        "YYZ": "Canadá",
+        "CUN": "México",
+        "EZE": "Argentina", "AEP": "Argentina",
+        "SCL": "Chile",
+        "MVD": "Uruguai",
+        "LIM": "Peru",
+        "BOG": "Colômbia",
+        "LHR": "Reino Unido", "LGW": "Reino Unido",
+        "FRA": "Alemanha", "BER": "Alemanha", "MUC": "Alemanha",
+        "AMS": "Holanda",
+        "ZRH": "Suíça", "GVA": "Suíça",
+        "DUB": "Irlanda",
+        "BRU": "Bélgica",
+        "ATH": "Grécia",
+        "IST": "Turquia",
+        "DXB": "Emirados Árabes",
+        "DOH": "Catar",
+        "NRT": "Japão", "HND": "Japão",
+    }
+    if code_upper in code_to_country:
+        country = code_to_country[code_upper]
+    elif "," in name:
+        country = name.split(",")[-1].strip()
+    else:
+        country = name.strip()
+    flag = COUNTRY_FLAGS.get(country, "🌐")
+    return country, flag
+
+
+@app.get("/api/deals")
+async def get_deals(origin: str | None = None):
+    """
+    Retorna super promoções deduplicadas filtradas pelos destinos ativos do config.json,
+    já enriquecidas com Smart Score, preço por pessoa e links validados.
+    """
+    cfg = load_config()
+    kiwi_provider.api_key = cfg.get("providers", {}).get("kiwi_api_key", "").strip()
+    search_cfg = cfg.get("search", {})
+    eff_origin = origin.upper() if origin else "ALL"
+    adults = search_cfg.get("adults", 1)
+    children = search_cfg.get("children", 0)
+    destinations = search_cfg.get("destinations", [])
+    allowed_airports = _get_all_active_airport_codes(destinations)
+    configured_origins = _get_configured_origins(search_cfg)
+
+    deals = history_engine.get_all_promotions(
+        adults=adults,
+        children=children,
+        limit=60,
+        origin=eff_origin,
+        allowed_destinations=allowed_airports,
+        allowed_origins=configured_origins,
+    )
+
+    # Cache rápido de mediana/mínimo por destino para pontuar cada promoção
+    dest_baselines: dict[str, tuple[float | None, float | None]] = {}
+    for d in deals:
+        validate_and_enrich_flight(d, search_cfg)
+        dest_key = (d.get("destination") or "").upper()
+        if dest_key not in dest_baselines:
+            st = history_engine.get_route_stats(
+                eff_origin, dest_key, adults=adults, children=children,
+                destinations=expand_destination_airports(dest_key),
+                allowed_origins=configured_origins,
+            )
+            dest_baselines[dest_key] = (st.get("min_price"), st.get("median_price"))
+        r_min, r_med = dest_baselines[dest_key]
+        score, ppp = compute_smart_score(d, route_min=r_min, route_median=r_med)
+        d["smart_score"] = score
+        d["price_per_person"] = ppp
+
+    if deals:
+        best_val = max(deals, key=lambda x: (x.get("smart_score", 0), -float(x.get("price") or 999999)))
+        best_val["is_best_value"] = True
+        cheapest = min(deals, key=lambda x: float(x.get("price") or 999999))
+        cheapest["is_cheapest"] = True
+
+    return deals
+
+
+@app.get("/api/overview")
+async def get_overview(origin: str | None = None):
+    """Retorna visão geral de todos os destinos com mediana, termômetro de decisão e melhor voo validado."""
+    cfg = load_config()
+    kiwi_provider.api_key = cfg.get("providers", {}).get("kiwi_api_key", "").strip()
+    search_cfg = cfg.get("search", {})
+    eff_origin = origin.upper() if origin else search_cfg.get("origin", "GRU")
+    destinations = search_cfg.get("destinations", [])
+    configured_origins = _get_configured_origins(search_cfg)
+    adults = search_cfg.get("adults", 1)
+    children = search_cfg.get("children", 0)
+
+    overview = {}
+    for d in destinations:
+        code = d.get("code", "").upper()
+        alt_airports = d.get("alt_airports")
+        airports = expand_destination_airports(code, alt_airports)
+        trip_type = d.get("trip_type")
+        alert_price = d.get("alert_price_threshold")
+
+        stats = history_engine.get_route_stats(
+            eff_origin, code, trip_type=trip_type, adults=adults, children=children,
+            destinations=airports, alert_price=alert_price,
+            allowed_origins=configured_origins,
+        )
+        monthly = history_engine.get_monthly_stats(
+            eff_origin, code, trip_type=trip_type, adults=adults, children=children,
+            destinations=airports,
+            allowed_origins=configured_origins,
+        )
+
+        cf = stats.get("cheapest_flight")
+        if cf:
+            validate_and_enrich_flight(cf, search_cfg, fallback_dest=code)
+            score, ppp = compute_smart_score(cf, route_min=stats.get("min_price"), route_median=stats.get("median_price"))
+            cf["smart_score"] = score
+            cf["price_per_person"] = ppp
+
+        if monthly.get("best_month"):
+            bm = monthly["best_month"]
+            bm["destination"] = bm.get("destination") or code
+            validate_and_enrich_flight(bm, search_cfg, fallback_dest=code)
+
+        for m in monthly.get("months", []):
+            m["destination"] = m.get("destination") or code
+            validate_and_enrich_flight(m, search_cfg, fallback_dest=code)
+
+        overview[code] = {
+            "code": code,
+            "name": d.get("name", code),
+            "alt_airports": alt_airports or airports[1:],
+            "trip_type": trip_type,
+            "min_price": stats.get("min_price"),
+            "avg_price": stats.get("avg_price"),
+            "median_price": stats.get("median_price"),
+            "p10_price": stats.get("p10_price"),
+            "live_min_price": stats.get("live_min_price"),
+            "decision": stats.get("decision"),
+            "cheapest_provider": stats.get("cheapest_provider", "Google Flights"),
+            "cheapest_airline": stats.get("cheapest_airline", "N/A"),
+            "cheapest_flight": cf,
+            "smart_score": cf.get("smart_score") if cf else None,
+            "total_samples": stats.get("total_samples", 0),
+            "best_month": monthly.get("best_month"),
+        }
+    return overview
+
+
+@app.get("/api/country-rankings")
+async def get_country_rankings(origin: str | None = None):
+    """
+    Retorna a tabela de ranking por país pesquisado, ordenando do país com menor tarifa
+    para o mais caro, com média ponderada real, mediana, links validados e insights inteligentes.
+    """
+    cfg = load_config()
+    search_cfg = cfg.get("search", {})
+    eff_origin = origin.upper() if origin else search_cfg.get("origin", "GRU")
+    destinations = search_cfg.get("destinations", [])
+    configured_origins = _get_configured_origins(search_cfg)
+    adults = search_cfg.get("adults", 1)
+    children = search_cfg.get("children", 0)
+
+    country_groups: dict[str, list[dict[str, Any]]] = {}
+    for d in destinations:
+        code = d.get("code", "").upper()
+        name = d.get("name", code)
+        country, _ = resolve_country(code, name)
+        country_groups.setdefault(country, []).append(d)
+
+    rankings = []
+    for country, dest_list in country_groups.items():
+        flag = COUNTRY_FLAGS.get(country, "🌐")
+        cities_data = []
+        total_samples = 0
+        min_price = None
+        cheapest_flight = None
+        cheapest_dest = None
+        best_month = None
+
+        weighted_avg_num = 0.0
+        weighted_avg_den = 0
+        city_medians: list[float] = []
+
+        for d in dest_list:
+            code = d.get("code", "").upper()
+            airports = expand_destination_airports(code, d.get("alt_airports"))
+            trip_type = d.get("trip_type")
+            alert_price = d.get("alert_price_threshold")
+
+            stats = history_engine.get_route_stats(
+                eff_origin, code, trip_type=trip_type, adults=adults, children=children,
+                destinations=airports, alert_price=alert_price,
+                allowed_origins=configured_origins,
+            )
+            monthly = history_engine.get_monthly_stats(
+                eff_origin, code, trip_type=trip_type, adults=adults, children=children,
+                destinations=airports,
+                allowed_origins=configured_origins,
+            )
+
+            samples = int(stats.get("total_samples", 0))
+            total_samples += samples
+            p = stats.get("min_price")
+            c_avg = stats.get("avg_price")
+            c_med = stats.get("median_price")
+
+            if c_avg is not None and samples > 0:
+                weighted_avg_num += float(c_avg) * samples
+                weighted_avg_den += samples
+            if c_med is not None:
+                city_medians.append(float(c_med))
+
+            if p is not None and (min_price is None or p < min_price):
+                min_price = p
+                cf_raw = stats.get("cheapest_flight") or {}
+                cheapest_dest = {
+                    "code": code,
+                    "airport_code": cf_raw.get("destination") or code,
+                    "name": d.get("name", code),
+                    "price": round(float(p), 2),
+                    "airline": stats.get("cheapest_airline", "N/A"),
+                    "provider": stats.get("cheapest_provider", "Google Flights"),
+                    "origin": cf_raw.get("origin") or ("GRU" if eff_origin == "ALL" else eff_origin),
+                    "decision": stats.get("decision"),
+                }
+                cheapest_flight = cf_raw if cf_raw else None
+
+            m_bm = monthly.get("best_month")
+            if m_bm and m_bm.get("min_price") is not None:
+                if best_month is None or m_bm["min_price"] < best_month["min_price"]:
+                    best_month = dict(m_bm)
+                    best_month["city"] = code
+                    best_month["destination"] = best_month.get("destination") or code
+
+            cities_data.append({
+                "code": code,
+                "name": d.get("name", code),
+                "min_price": p,
+                "median_price": c_med,
+                "avg_price": c_avg,
+                "airline": stats.get("cheapest_airline", "N/A"),
+                "provider": stats.get("cheapest_provider", "Google Flights"),
+                "total_samples": samples,
+                "decision": stats.get("decision"),
+            })
+
+        avg_price = round(weighted_avg_num / weighted_avg_den, 2) if weighted_avg_den > 0 else None
+        median_price = round(min(city_medians), 2) if city_medians else avg_price
+
+        if cheapest_flight:
+            fallback_c = cheapest_dest["code"] if cheapest_dest else ""
+            validate_and_enrich_flight(cheapest_flight, search_cfg, fallback_dest=fallback_c)
+            score, ppp = compute_smart_score(cheapest_flight, route_min=min_price, route_median=median_price)
+            cheapest_flight["smart_score"] = score
+            cheapest_flight["price_per_person"] = ppp
+
+        if best_month:
+            bm_dest = best_month.get("destination") or best_month.get("city") or (cheapest_dest["code"] if cheapest_dest else "")
+            bm_orig = best_month.get("origin") or (cheapest_dest["origin"] if cheapest_dest else ("GRU" if eff_origin == "ALL" else eff_origin))
+            validate_and_enrich_flight(best_month, search_cfg, fallback_dest=bm_dest, fallback_origin=bm_orig)
+
+        rankings.append({
+            "country": country,
+            "flag": flag,
+            "min_price": round(float(min_price), 2) if min_price is not None else None,
+            "avg_price": avg_price,
+            "median_price": median_price,
+            "cheapest_destination": cheapest_dest,
+            "cheapest_flight": cheapest_flight,
+            "best_month": best_month,
+            "cities": cities_data,
+            "total_cities": len(dest_list),
+            "total_samples": total_samples,
+            "has_data": min_price is not None,
+        })
+
+    with_data = [r for r in rankings if r["has_data"]]
+    without_data = [r for r in rankings if not r["has_data"]]
+    with_data.sort(key=lambda r: r["min_price"])
+
+    for idx, r in enumerate(with_data, start=1):
+        r["rank"] = idx
+        if idx == 1:
+            r["badge"] = "CAMPEÃO DE MENOR PREÇO 🥇"
+        elif idx == 2:
+            r["badge"] = "VICE-CAMPEÃO 🥈"
+        elif idx == 3:
+            r["badge"] = "3º LUGAR 🥉"
+        else:
+            r["badge"] = f"TOP {idx}"
+
+    for r in without_data:
+        r["rank"] = "--"
+        r["badge"] = "AGUARDANDO SCAN"
+
+    combined = with_data + without_data
+
+    # Gera insights inteligentes comparativos entre países e aeroportos
+    smart_insights: list[str] = []
+    euro_countries = [r for r in with_data if r["country"] in {"Portugal", "Espanha", "Itália", "França", "Reino Unido", "Alemanha"}]
+    if len(euro_countries) >= 2:
+        first_eu = euro_countries[0]
+        last_eu = euro_countries[-1]
+        diff = round(last_eu["min_price"] - first_eu["min_price"], 2)
+        if diff >= 300:
+            smart_insights.append(
+                f"💡 Estratégia Hub Europa: entrar por {first_eu['country']} ({first_eu['cheapest_destination']['name'].split(',')[0]}) "
+                f"sai R$ {diff:,.0f} mais barato que voar direto para {last_eu['country']}.".replace(",", ".")
+            )
+
+    if len(with_data) >= 1:
+        top1 = with_data[0]
+        if top1.get("best_month") and top1["best_month"].get("month_name"):
+            smart_insights.append(
+                f"🗓️ Melhor janela geral: {top1['country']} ({top1['cheapest_destination']['code']}) atinge o piso em "
+                f"{top1['best_month']['month_name']} por R$ {top1['best_month']['min_price']:,.0f}.".replace(",", ".")
+            )
+
+    if eff_origin == "ALL":
+        vcp_wins = [r["country"] for r in with_data if (r.get("cheapest_destination") or {}).get("origin") == "VCP"]
+        if vcp_wins:
+            smart_insights.append(
+                f"🛫 Viracopos (VCP) lidera o menor preço em: {', '.join(vcp_wins)}."
+            )
+        else:
+            smart_insights.append(
+                "🛫 Guarulhos (GRU) apresenta hoje as menores tarifas entre os aeroportos pesquisados; use o filtro VCP para acompanhar voos diretos da Azul."
+            )
+
+    return {
+        "origin": eff_origin,
+        "available_origins": search_cfg.get("available_origins", [
+            {"code": "GRU", "name": "São Paulo (Guarulhos)"},
+            {"code": "VCP", "name": "Campinas (Viracopos)"},
+        ]),
+        "total_countries": len(combined),
+        "smart_insights": smart_insights,
+        "rankings": combined,
+    }
+
+
+@app.get("/api/flights/{dest_code}")
+async def get_destination_flights(dest_code: str, origin: str | None = None):
+    """Retorna estatísticas robustas, termômetro de compra, ranking deduplicado com Smart Score e validação."""
+    cfg = load_config()
+    kiwi_provider.api_key = cfg.get("providers", {}).get("kiwi_api_key", "").strip()
+    search_cfg = cfg.get("search", {})
+    eff_origin = origin.upper() if origin else search_cfg.get("origin", "GRU")
+    dest_code = dest_code.upper()
+    adults = search_cfg.get("adults", 1)
+    children = search_cfg.get("children", 0)
+
+    dest_item = next(
+        (d for d in search_cfg.get("destinations", []) if d.get("code", "").upper() == dest_code),
+        None,
+    )
+    trip_type = dest_item.get("trip_type") if dest_item else None
+    alert_price = dest_item.get("alert_price_threshold") if dest_item else None
+    airports = expand_destination_airports(dest_code, dest_item.get("alt_airports") if dest_item else None)
+    configured_origins = _get_configured_origins(search_cfg)
+
+    stats = history_engine.get_route_stats(
+        eff_origin, dest_code, trip_type=trip_type, adults=adults, children=children,
+        destinations=airports, alert_price=alert_price,
+        allowed_origins=configured_origins,
+    )
+    monthly = history_engine.get_monthly_stats(
+        eff_origin, dest_code, trip_type=trip_type, adults=adults, children=children,
+        destinations=airports,
+        allowed_origins=configured_origins,
+    )
+    rankings = history_engine.get_latest_rankings(
+        eff_origin, dest_code, trip_type=trip_type, adults=adults, children=children,
+        limit=40, destinations=airports,
+        allowed_origins=configured_origins,
+    )
+    trends = history_engine.get_price_trends_by_date(
+        eff_origin, dest_code, adults=adults, children=children, destinations=airports,
+        allowed_origins=configured_origins,
+    )
+
+    route_min = stats.get("min_price")
+    route_med = stats.get("median_price")
+
+    for f in rankings:
+        validate_and_enrich_flight(f, search_cfg, fallback_dest=dest_code)
+        score, ppp = compute_smart_score(f, route_min=route_min, route_median=route_med)
+        f["smart_score"] = score
+        f["price_per_person"] = ppp
+
+    if rankings:
+        rankings[0]["is_cheapest"] = True
+        best_val = max(rankings, key=lambda r: (r.get("smart_score", 0), -float(r.get("price") or 999999)))
+        best_val["is_best_value"] = True
+
+    if stats.get("cheapest_flight"):
+        cf = stats["cheapest_flight"]
+        validate_and_enrich_flight(cf, search_cfg, fallback_dest=dest_code)
+        score, ppp = compute_smart_score(cf, route_min=route_min, route_median=route_med)
+        cf["smart_score"] = score
+        cf["price_per_person"] = ppp
+
+    if monthly.get("best_month"):
+        bm = monthly["best_month"]
+        bm["destination"] = bm.get("destination") or dest_code
+        validate_and_enrich_flight(bm, search_cfg, fallback_dest=dest_code)
+
+    for m in monthly.get("months", []):
+        m["destination"] = m.get("destination") or dest_code
+        validate_and_enrich_flight(m, search_cfg, fallback_dest=dest_code)
+
+    validation_report = audit_payload_batch(rankings, search_cfg)
+
+    sr_cfg = normalize_smart_routing_config(search_cfg.get("smart_routing"))
+    dest_strategies = history_engine.get_smart_strategies(
+        origin=eff_origin,
+        destination=dest_code,
+        allowed_origins=configured_origins,
+        max_jumps=sr_cfg["max_jumps"],
+        adults=adults,
+        children=children,
+        limit=12,
+    )
+
+    return {
+        "destination": dest_code,
+        "airports_included": airports,
+        "origin": eff_origin,
+        "trip_type": trip_type,
+        "alert_price_threshold": alert_price,
+        "stats": stats,
+        "decision": stats.get("decision"),
+        "best_month": monthly.get("best_month"),
+        "monthly_stats": monthly.get("months", []),
+        "flights": rankings,
+        "trends": trends,
+        "smart_strategies": dest_strategies,
+        "smart_routing_config": sr_cfg,
+        "validation": validation_report,
+        "search_params": {
+            "adults": adults,
+            "children": children,
+            "carry_on_bags": search_cfg.get("carry_on_bags", 0),
+            "checked_bags": search_cfg.get("checked_bags", 0),
+            "seat_type": search_cfg.get("seat_type", "economy"),
+        },
+    }
+
+
+@app.get("/api/health/validation")
+async def validate_system_health():
+    """
+    Endpoint de auditoria ponta-a-ponta: verifica integridade do SQLite, links de compra,
+    ausência de duplicatas reais em cada lista e sincronização de passageiros/bagagens em toda a API.
+    """
+    cfg = load_config()
+    search_cfg = cfg.get("search", {})
+    destinations = search_cfg.get("destinations", [])
+    allowed_airports = _get_all_active_airport_codes(destinations)
+    configured_origins = _get_configured_origins(search_cfg)
+
+    db_diag = history_engine.get_database_diagnostics(
+        allowed_destinations=allowed_airports,
+        allowed_origins=configured_origins,
+    )
+
+    # Audita ao vivo cada domínio no seu escopo para detectar duplicatas reais sem falsos positivos cruzados
+    country_resp = await get_country_rankings(origin="ALL")
+    deals_resp = await get_deals(origin="ALL")
+
+    country_items: list[dict[str, Any]] = []
+    for r in country_resp.get("rankings", []):
+        if r.get("cheapest_flight"):
+            country_items.append(r["cheapest_flight"])
+
+    bm_items: list[dict[str, Any]] = []
+    for r in country_resp.get("rankings", []):
+        if r.get("best_month"):
+            bm_items.append(r["best_month"])
+
+    deals_audit = audit_payload_batch(deals_resp[:30], search_cfg)
+    countries_audit = audit_payload_batch(country_items, search_cfg)
+    bm_audit = audit_payload_batch(bm_items, search_cfg)
+
+    sample_dest_audits = []
+    for d in destinations[:3]:
+        d_resp = await get_destination_flights(d.get("code", "LIS"), origin="ALL")
+        sample_dest_audits.append(d_resp["validation"])
+
+    all_audits = [deals_audit, countries_audit, bm_audit, *sample_dest_audits]
+    adv_state = adv_search_engine.get_state()
+    if adv_state.get("validation") and adv_state["validation"].get("checked_count", 0) > 0:
+        all_audits.append(adv_state["validation"])
+    checked_total = sum(a["checked_count"] for a in all_audits)
+    valid_total = sum(a["valid_count"] for a in all_audits)
+    dupes_total = sum(a["duplicates_found"] for a in all_audits)
+    pax_synced = all(a["passengers_synced"] for a in all_audits)
+
+    warnings: list[str] = []
+    for a in all_audits:
+        for w in a["warnings"]:
+            if w not in warnings:
+                warnings.append(w)
+
+    if db_diag.get("invalid_price_records", 0) > 0:
+        warnings.append(f"{db_diag['invalid_price_records']} registros no SQLite com preço <= 0.")
+
+    origins = search_cfg.get("origins") or [search_cfg.get("origin", "GRU")]
+    by_origin = db_diag.get("records_by_origin", {})
+    missing_origins = [o for o in origins if by_origin.get(o, 0) == 0]
+
+    is_valid = len(warnings) == 0 and valid_total == checked_total and dupes_total == 0
+    valid_pct = round((valid_total / checked_total) * 100.0, 1) if checked_total > 0 else 100.0
+
+    return {
+        "status": "ok" if is_valid else "warning",
+        "is_valid": is_valid,
+        "valid_links_pct": valid_pct,
+        "checked_items": checked_total,
+        "valid_items": valid_total,
+        "duplicates_found": dupes_total,
+        "passengers_synced": pax_synced,
+        "warnings": warnings[:10],
+        "missing_origins_pending_scan": missing_origins,
+        "database": db_diag,
+        "providers": {
+            "google_flights": {"enabled": bool(cfg.get("providers", {}).get("google_flights", True)), "status": "Ativo"},
+            "kiwi_graphql": {"enabled": True, "status": "Ativo (Gratuito)"},
+        },
+        "active_filter_summary": {
+            "origins": origins,
+            "destinations_count": len(destinations),
+            "airports_monitored": allowed_airports,
+            "adults": search_cfg.get("adults", 1),
+            "children": search_cfg.get("children", 0),
+            "carry_on_bags": search_cfg.get("carry_on_bags", 0),
+            "checked_bags": search_cfg.get("checked_bags", 0),
+            "seat_type": search_cfg.get("seat_type", "economy"),
+        },
+        "checked_at": datetime.now().isoformat(),
+    }
+
+
+@app.post("/api/scan")
+async def trigger_scan(background_tasks: BackgroundTasks, force: bool = False):
+    """Gatilho para iniciar uma nova varredura em background."""
+    if scan_state["is_running"]:
+        return {"status": "running", "message": "Varredura já está em andamento."}
+    if recommendation_state["is_running"]:
+        if force:
+            logger.info("Forçando parada da recomendação para iniciar varredura principal...")
+            recommendation_cancel_event.set()
+        else:
+            return {"status": "busy", "message": "A análise de 18 meses está em andamento. Pare-a antes ou use Forçar."}
+
+    background_tasks.add_task(run_full_scan_sync)
+    return {"status": "started", "message": "Varredura iniciada em segundo plano!"}
+
+
+@app.get("/api/scan/status")
+async def get_scan_status():
+    """Consulta o progresso da varredura atual."""
+    return scan_state
+
+
+def run_recommendation_scan_sync():
+    """Varre datas amostrais (terças/quartas + Zoom-In) nos próximos 18 meses para todos os destinos."""
+    global recommendation_state
+    with recommendation_lock:
+        if recommendation_state["is_running"]:
+            return
+        recommendation_state["is_running"] = True
+        recommendation_state["error"] = None
+        recommendation_state["progress"] = 0.0
+        recommendation_state["completed"] = 0
+
+    cfg = load_config()
+    kiwi_provider.api_key = cfg.get("providers", {}).get("kiwi_api_key", "").strip()
+    search_cfg = cfg.get("search", {})
+    destinations = search_cfg.get("destinations", [])
+    adults = search_cfg.get("adults", 1)
+    children = search_cfg.get("children", 0)
+    infants_on_lap = search_cfg.get("infants_on_lap", 0)
+    carry_on_bags = search_cfg.get("carry_on_bags", 0)
+    checked_bags = search_cfg.get("checked_bags", 0)
+    seat_type = search_cfg.get("seat_type", "economy")
+    max_stops = search_cfg.get("max_stops")
+    currency = search_cfg.get("currency", "BRL")
+    min_discount_pct = search_cfg.get("min_discount_percent_deal", 15.0)
+
+    origins = search_cfg.get("origins") or [search_cfg.get("origin", "GRU")]
+    recommendation_cancel_event.clear()
+    try:
+        total_steps = max(1, len(origins) * len(destinations))
+        step_idx = 0
+        for cur_orig in origins:
+            if recommendation_cancel_event.is_set():
+                break
+            for dest_item in destinations:
+                if recommendation_cancel_event.is_set():
+                    logger.info("Varredura de recomendação interrompida pelo usuário.")
+                    recommendation_state["error"] = "Interrompida pelo usuário"
+                    break
+
+                step_idx += 1
+                dest_code = dest_item.get("code")
+                dest_name = dest_item.get("name", dest_code)
+                alt_airports = dest_item.get("alt_airports")
+                trip_type = dest_item.get("trip_type", search_cfg.get("default_trip_type", "round-trip"))
+                min_stay = dest_item.get("min_stay_days", search_cfg.get("default_min_stay_days", 7))
+                max_stay = dest_item.get("max_stay_days", search_cfg.get("default_max_stay_days", 12))
+                alert_price = dest_item.get("alert_price_threshold")
+
+                recommendation_state["current_destination"] = f"{cur_orig} -> {dest_code} ({dest_name})"
+
+                def progress_callback(current, total, s_idx=step_idx):
+                    overall = ((s_idx - 1) / total_steps) + (current / max(1, total)) * (1 / total_steps)
+                    recommendation_state["completed"] = current
+                    recommendation_state["total"] = total
+                    recommendation_state["progress"] = min(1.0, overall)
+
+                logger.info(f"[Recomendação] Varrendo 18 meses para {cur_orig} -> {dest_code} ({trip_type})...")
+                scanner.scan_best_months(
+                    origin=cur_orig,
+                    destination=dest_code,
+                    trip_type=trip_type,
+                    min_stay_days=min_stay,
+                    max_stay_days=max_stay,
+                    adults=adults,
+                    children=children,
+                    infants_on_lap=infants_on_lap,
+                    carry_on_bags=carry_on_bags,
+                    checked_bags=checked_bags,
+                    currency=currency,
+                    seat_type=seat_type,
+                    max_stops=max_stops,
+                    alert_price=alert_price,
+                    min_discount_pct=min_discount_pct,
+                    months_ahead=18,
+                    samples_per_month=3,
+                    progress_callback=progress_callback,
+                    cancel_event=recommendation_cancel_event,
+                    alt_airports=alt_airports,
+                )
+
+                if recommendation_cancel_event.is_set():
+                    logger.info("Varredura de recomendação interrompida durante o destino.")
+                    recommendation_state["error"] = "Interrompida pelo usuário"
+                    break
+
+        # Fase Inteligente Pós-18M: descobre Estratégias & Jumps (padrão 1 salto, configurável até 3)
+        sr_cfg = normalize_smart_routing_config(search_cfg.get("smart_routing"))
+        if not recommendation_cancel_event.is_set() and sr_cfg["enabled"] and sr_cfg["include_in_18m_scan"]:
+            recommendation_state["current_destination"] = (
+                f"Calculando Estratégias & Jumps 18M (até {sr_cfg['max_jumps']} salto(s))..."
+            )
+            logger.info(
+                f"[Recomendação] Executando motor de Estratégias & Jumps 18M (max_jumps={sr_cfg['max_jumps']})..."
+            )
+            smart_router.run_configured_18m_scan(
+                cfg=cfg,
+                fetch_live=True,
+                external_cancel_event=recommendation_cancel_event,
+            )
+
+    except Exception as exc:
+        logger.error(f"Erro durante varredura de recomendação: {exc}", exc_info=True)
+        recommendation_state["error"] = str(exc)
+    finally:
+        recommendation_state["is_running"] = False
+        was_cancelled = recommendation_cancel_event.is_set()
+        recommendation_state["progress"] = 1.0 if not was_cancelled else recommendation_state.get("progress", 0.0)
+        status_suffix = " (Interrompida)" if was_cancelled else ""
+        recommendation_state["last_run"] = datetime.now().strftime("%d/%m/%Y %H:%M:%S") + status_suffix
+        logger.info(f"Varredura de recomendação de melhor mês concluída{status_suffix}.")
+
+
+@app.post("/api/scan/stop")
+async def stop_scan():
+    """Interrompe imediatamente a varredura principal em andamento."""
+    if scan_state["is_running"]:
+        scan_cancel_event.set()
+        return {"status": "stopping", "message": "Solicitação de parada enviada com sucesso."}
+    return {"status": "idle", "message": "Nenhuma varredura em andamento."}
+
+
+@app.post("/api/recommendation-scan/stop")
+async def stop_recommendation_scan():
+    """Interrompe imediatamente a análise de recomendação de melhor mês em andamento."""
+    if recommendation_state["is_running"]:
+        recommendation_cancel_event.set()
+        return {"status": "stopping", "message": "Solicitação de parada da recomendação enviada com sucesso."}
+    return {"status": "idle", "message": "Nenhuma análise de recomendação em andamento."}
+
+
+@app.post("/api/recommendation-scan")
+async def trigger_recommendation_scan(background_tasks: BackgroundTasks, force: bool = False):
+    """Dispara varredura inteligente de 18 meses para identificar o melhor mês para viajar."""
+    if recommendation_state["is_running"]:
+        return {"status": "running", "message": "Varredura de recomendação já está em andamento."}
+    if scan_state["is_running"]:
+        if force:
+            logger.info("Forçando parada da varredura principal para iniciar a recomendação...")
+            scan_cancel_event.set()
+        else:
+            return {"status": "busy", "message": "A varredura regular de datas está em execução. Pare-a antes ou use o modo forçado."}
+
+    background_tasks.add_task(run_recommendation_scan_sync)
+    return {"status": "started", "message": "Varredura inteligente de 18 meses iniciada!"}
+
+
+@app.get("/api/recommendation-scan/status")
+async def get_recommendation_scan_status():
+    """Consulta o progresso da varredura de recomendação."""
+    return recommendation_state
+
+
+@app.get("/api/best-months/{dest_code}")
+async def get_best_months(dest_code: str, origin: str | None = None):
+    """Retorna análise mensal completa dos próximos 18 meses para um destino."""
+    cfg = load_config()
+    kiwi_provider.api_key = cfg.get("providers", {}).get("kiwi_api_key", "").strip()
+    search_cfg = cfg.get("search", {})
+    eff_origin = origin.upper() if origin else search_cfg.get("origin", "GRU")
+    dest_code = dest_code.upper()
+    adults = search_cfg.get("adults", 1)
+    children = search_cfg.get("children", 0)
+
+    dest_item = next(
+        (d for d in search_cfg.get("destinations", []) if d.get("code", "").upper() == dest_code),
+        None,
+    )
+    trip_type = dest_item.get("trip_type") if dest_item else None
+    airports = expand_destination_airports(dest_code, dest_item.get("alt_airports") if dest_item else None)
+    configured_origins = _get_configured_origins(search_cfg)
+
+    monthly = history_engine.get_monthly_stats(
+        eff_origin, dest_code, trip_type=trip_type, adults=adults, children=children, destinations=airports,
+        allowed_origins=configured_origins,
+    )
+    if monthly.get("best_month"):
+        validate_and_enrich_flight(monthly["best_month"], search_cfg, fallback_dest=dest_code)
+    for m in monthly.get("months", []):
+        validate_and_enrich_flight(m, search_cfg, fallback_dest=dest_code)
+
+    return {
+        "destination": dest_code,
+        "origin": eff_origin,
+        "best_month": monthly.get("best_month"),
+        "months": monthly.get("months", []),
+        "has_multi_month_data": len(monthly.get("months", [])) > 1,
+        "recommendation_last_run": recommendation_state.get("last_run"),
+    }
+
+
+def _validate_iata_or_400(raw_code: str, field_name: str) -> str:
+    cleaned = (raw_code or "").strip().upper()
+    if not IATA_CODE_RE.match(cleaned):
+        raise HTTPException(status_code=400, detail=f"Código IATA inválido para {field_name}: '{raw_code}'. Use 3 letras (ex: GRU, VCP, LIS).")
+    return cleaned
+
+
+def _build_default_destination(code: str, name: str = "", alert_price: float | None = None, search_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    s = search_cfg or {}
+    alt = [a for a in METROPOLITAN_AIRPORTS.get(code, []) if a != code]
+    item: dict[str, Any] = {
+        "code": code,
+        "name": name.strip() or code,
+        "alert_price_threshold": float(alert_price) if alert_price and alert_price > 0 else 4500,
+        "trip_type": s.get("default_trip_type", "round-trip"),
+        "min_stay_days": int(s.get("default_min_stay_days", 7)),
+        "max_stay_days": int(s.get("default_max_stay_days", 12)),
+    }
+    if alt:
+        item["alt_airports"] = alt
+    return item
+
+
+@app.post("/api/origins/manage")
+async def manage_origin(code: str, name: str = "", action: str = "add"):
+    """Adiciona, remove ou define como principal uma origem dinâmica no config.json."""
+    orig_code = _validate_iata_or_400(code, "origem")
+    act = (action or "add").strip().lower()
+    if act not in ("add", "remove", "set_primary"):
+        raise HTTPException(status_code=400, detail="Ação inválida. Use add, remove ou set_primary.")
+
+    cfg = load_config()
+    search_cfg = cfg.setdefault("search", {})
+    origins: list[str] = [o.strip().upper() for o in (search_cfg.get("origins") or [search_cfg.get("origin", "GRU")]) if o and o.strip()]
+    avail: list[dict[str, str]] = list(search_cfg.get("available_origins") or [])
+
+    def _ensure_avail(c: str, n: str):
+        if not any((item.get("code") or "").upper() == c for item in avail):
+            avail.append({"code": c, "name": n.strip() or c})
+
+    if act == "add":
+        if orig_code not in origins:
+            origins.append(orig_code)
+        _ensure_avail(orig_code, name)
+        if not search_cfg.get("origin"):
+            search_cfg["origin"] = orig_code
+    elif act == "remove":
+        if orig_code in origins:
+            if len(origins) <= 1:
+                raise HTTPException(status_code=400, detail="É obrigatório manter pelo menos 1 aeroporto de origem ativo.")
+            origins = [o for o in origins if o != orig_code]
+        if (search_cfg.get("origin") or "").upper() == orig_code:
+            search_cfg["origin"] = origins[0]
+    elif act == "set_primary":
+        search_cfg["origin"] = orig_code
+        if orig_code not in origins:
+            origins.insert(0, orig_code)
+        _ensure_avail(orig_code, name)
+
+    search_cfg["origins"] = origins
+    search_cfg["available_origins"] = avail
+    save_config(cfg)
+
+    return {
+        "status": "ok",
+        "origin": search_cfg["origin"],
+        "origins": origins,
+        "available_origins": avail,
+    }
+
+
+@app.post("/api/destinations/quick-add")
+async def quick_add_destination(code: str, name: str = "", alert_price: float | None = None):
+    """Adiciona rapidamente um novo destino ao monitoramento sem duplicar códigos existentes ou alt_airports."""
+    dest_code = _validate_iata_or_400(code, "destino")
+    cfg = load_config()
+    search_cfg = cfg.setdefault("search", {})
+    destinations: list[dict[str, Any]] = list(search_cfg.get("destinations") or [])
+
+    for d in destinations:
+        d_code = (d.get("code") or "").upper()
+        alts = [a.upper() for a in (d.get("alt_airports") or [])]
+        if dest_code == d_code or dest_code in alts:
+            return {"status": "exists", "code": d_code, "destination": d}
+
+    new_item = _build_default_destination(dest_code, name=name, alert_price=alert_price, search_cfg=search_cfg)
+    destinations.append(new_item)
+    search_cfg["destinations"] = destinations
+    save_config(cfg)
+
+    return {"status": "added", "code": dest_code, "destination": new_item}
+
+
+def run_single_route_scan_sync(target_origins: list[str], dest_item: dict[str, Any], mode: str):
+    """Executa garimpo direcionado (datas atuais ou 18 meses) para apenas 1 destino."""
+    global scan_state, recommendation_state
+
+    # Aguarda brevemente caso uma varredura anterior esteja concluindo cancelamento
+    for _ in range(30):
+        busy = recommendation_state["is_running"] if mode == "18months" else scan_state["is_running"]
+        if not busy:
+            break
+        time.sleep(0.1)
+
+    cfg = load_config()
+    kiwi_provider.api_key = cfg.get("providers", {}).get("kiwi_api_key", "").strip()
+    search_cfg = cfg.get("search", {})
+    dep_start = search_cfg.get("departure_start_date")
+    dep_end = search_cfg.get("departure_end_date")
+    adults = search_cfg.get("adults", 1)
+    children = search_cfg.get("children", 0)
+    infants_on_lap = search_cfg.get("infants_on_lap", 0)
+    carry_on_bags = search_cfg.get("carry_on_bags", 0)
+    checked_bags = search_cfg.get("checked_bags", 0)
+    seat_type = search_cfg.get("seat_type", "economy")
+    max_stops = search_cfg.get("max_stops")
+    currency = search_cfg.get("currency", "BRL")
+    min_discount_pct = search_cfg.get("min_discount_percent_deal", 15.0)
+
+    dest_code = (dest_item.get("code") or "").upper()
+    dest_name = dest_item.get("name", dest_code)
+    alt_airports = dest_item.get("alt_airports")
+    trip_type = dest_item.get("trip_type", search_cfg.get("default_trip_type", "round-trip"))
+    min_stay = dest_item.get("min_stay_days", search_cfg.get("default_min_stay_days", 7))
+    max_stay = dest_item.get("max_stay_days", search_cfg.get("default_max_stay_days", 12))
+    alert_price = dest_item.get("alert_price_threshold")
+
+    is_rec = mode == "18months"
+    state_ref = recommendation_state if is_rec else scan_state
+    lock_ref = recommendation_lock if is_rec else scan_lock
+    cancel_ev = recommendation_cancel_event if is_rec else scan_cancel_event
+
+    with lock_ref:
+        if state_ref["is_running"]:
+            return
+        state_ref["is_running"] = True
+        state_ref["error"] = None
+        state_ref["progress"] = 0.0
+        state_ref["completed"] = 0
+
+    cancel_ev.clear()
+    try:
+        total_origins = max(1, len(target_origins))
+        for o_idx, cur_orig in enumerate(target_origins, start=1):
+            if cancel_ev.is_set():
+                state_ref["error"] = "Interrompido pelo usuário"
+                break
+
+            state_ref["current_destination"] = f"{cur_orig} -> {dest_code} ({dest_name})"
+
+            def progress_callback(current, total, orig_i=o_idx):
+                overall = ((orig_i - 1) / total_origins) + (current / max(1, total)) * (1 / total_origins)
+                state_ref["completed"] = current
+                state_ref["total"] = total
+                state_ref["progress"] = min(1.0, overall)
+
+            logger.info(f"[Garimpo Direcionado:{mode}] Varrendo {cur_orig} -> {dest_code}...")
+            if is_rec:
+                scanner.scan_best_months(
+                    origin=cur_orig,
+                    destination=dest_code,
+                    trip_type=trip_type,
+                    min_stay_days=min_stay,
+                    max_stay_days=max_stay,
+                    adults=adults,
+                    children=children,
+                    infants_on_lap=infants_on_lap,
+                    carry_on_bags=carry_on_bags,
+                    checked_bags=checked_bags,
+                    currency=currency,
+                    seat_type=seat_type,
+                    max_stops=max_stops,
+                    alert_price=alert_price,
+                    min_discount_pct=min_discount_pct,
+                    months_ahead=18,
+                    samples_per_month=3,
+                    progress_callback=progress_callback,
+                    cancel_event=cancel_ev,
+                    alt_airports=alt_airports,
+                )
+            else:
+                scanner.scan(
+                    origin=cur_orig,
+                    destination=dest_code,
+                    trip_type=trip_type,
+                    dep_start=dep_start,
+                    dep_end=dep_end,
+                    min_stay_days=min_stay,
+                    max_stay_days=max_stay,
+                    adults=adults,
+                    children=children,
+                    infants_on_lap=infants_on_lap,
+                    carry_on_bags=carry_on_bags,
+                    checked_bags=checked_bags,
+                    currency=currency,
+                    seat_type=seat_type,
+                    max_stops=max_stops,
+                    alert_price=alert_price,
+                    min_discount_pct=min_discount_pct,
+                    show_progress=False,
+                    progress_callback=progress_callback,
+                    cancel_event=cancel_ev,
+                    alt_airports=alt_airports,
+                )
+        if is_rec and not cancel_ev.is_set():
+            sr_cfg = normalize_smart_routing_config(search_cfg.get("smart_routing"))
+            if sr_cfg["enabled"] and sr_cfg["include_in_18m_scan"]:
+                state_ref["current_destination"] = (
+                    f"Jumps 18M para {dest_code} (até {sr_cfg['max_jumps']} salto(s))..."
+                )
+                smart_router.run_configured_18m_scan(
+                    cfg=cfg,
+                    origins_override=target_origins,
+                    destinations_override=[dest_code],
+                    fetch_live=True,
+                    external_cancel_event=cancel_ev,
+                )
+    except Exception as exc:
+        logger.error(f"Erro no garimpo direcionado ({dest_code}): {exc}", exc_info=True)
+        state_ref["error"] = str(exc)
+    finally:
+        state_ref["is_running"] = False
+        was_cancelled = cancel_ev.is_set()
+        state_ref["progress"] = 1.0 if not was_cancelled else state_ref.get("progress", 0.0)
+        suffix = " (Interrompido)" if was_cancelled else ""
+        state_ref["last_run"] = datetime.now().strftime("%d/%m/%Y %H:%M:%S") + suffix
+
+
+@app.post("/api/scan/route")
+async def trigger_single_route_scan(
+    background_tasks: BackgroundTasks,
+    destination: str,
+    origin: str = "ALL",
+    dest_name: str = "",
+    mode: str = "dates",
+    auto_pin: bool = True,
+    force: bool = True,
+):
+    """Dispara varredura rápida focada em apenas 1 destino (para origem única ou todas as origens)."""
+    dest_code = _validate_iata_or_400(destination, "destino")
+    orig_clean = (origin or "ALL").strip().upper()
+    if orig_clean != "ALL":
+        orig_clean = _validate_iata_or_400(orig_clean, "origem")
+        if orig_clean == dest_code:
+            raise HTTPException(status_code=400, detail="Origem e destino não podem ser iguais.")
+
+    scan_mode = (mode or "dates").strip().lower()
+    if scan_mode not in ("dates", "18months"):
+        raise HTTPException(status_code=400, detail="Modo inválido. Use 'dates' ou '18months'.")
+
+    cfg = load_config()
+    search_cfg = cfg.setdefault("search", {})
+    destinations: list[dict[str, Any]] = list(search_cfg.get("destinations") or [])
+
+    dest_item = next(
+        (
+            d for d in destinations
+            if (d.get("code") or "").upper() == dest_code
+            or dest_code in [a.upper() for a in (d.get("alt_airports") or [])]
+        ),
+        None,
+    )
+
+    if dest_item is None:
+        dest_item = _build_default_destination(dest_code, name=dest_name, search_cfg=search_cfg)
+        if auto_pin:
+            destinations.append(dest_item)
+            search_cfg["destinations"] = destinations
+            save_config(cfg)
+
+    if orig_clean == "ALL":
+        target_origins = [o.strip().upper() for o in (search_cfg.get("origins") or [search_cfg.get("origin", "GRU")]) if o and o.strip()]
+    else:
+        target_origins = [orig_clean]
+        if auto_pin:
+            avail = list(search_cfg.get("available_origins") or [])
+            if not any((item.get("code") or "").upper() == orig_clean for item in avail):
+                avail.append({"code": orig_clean, "name": orig_clean})
+                search_cfg["available_origins"] = avail
+                save_config(cfg)
+
+    if scan_state["is_running"] or recommendation_state["is_running"]:
+        if force:
+            if scan_state["is_running"]:
+                scan_cancel_event.set()
+            if recommendation_state["is_running"]:
+                recommendation_cancel_event.set()
+        else:
+            return {"status": "busy", "message": "Já existe uma varredura em andamento. Use force=true para priorizar esta rota."}
+
+    background_tasks.add_task(run_single_route_scan_sync, target_origins, dest_item, scan_mode)
+    return {
+        "status": "started",
+        "mode": scan_mode,
+        "origins": target_origins,
+        "destination": dest_item["code"],
+        "message": f"Garimpo direcionado iniciado: {', '.join(target_origins)} ➔ {dest_item['code']}!",
+    }
+
+
+class SmartStrategyScanRequest(BaseModel):
+    origin: str = "ALL"
+    destinations: list[str] | None = None
+    max_jumps: int | None = None  # None -> usa config.json (padrão 1 salto)
+    transfer_buffer_days: int | None = None
+    preferred_hubs: list[str] | None = None
+    fetch_live: bool = False
+    save_preferences: bool = False
+
+
+@app.get("/api/strategies")
+async def get_smart_strategies(
+    origin: str | None = None,
+    destination: str | None = None,
+    max_jumps: int | None = None,
+    year_month: str | None = None,
+    only_cheaper: bool = False,
+):
+    """
+    Retorna estratégias inteligentes & jumps multi-salto (1..3 saltos) nos próximos 18 meses
+    para os destinos configurados, incluindo comparativo mensal Direto × Via Jump.
+    """
+    cfg = load_config()
+    search_cfg = cfg.get("search", {})
+    sr_cfg = normalize_smart_routing_config(search_cfg.get("smart_routing"))
+    eff_origin = (origin or "ALL").strip().upper()
+    eff_dest = (destination or "ALL").strip().upper()
+    eff_max_jumps = max(1, min(3, int(max_jumps))) if max_jumps is not None else sr_cfg["max_jumps"]
+    configured_origins = _get_configured_origins(search_cfg)
+    destinations_cfg = search_cfg.get("destinations", [])
+    configured_dest_codes = [str(d.get("code", "")).upper() for d in destinations_cfg if d.get("code")]
+    adults = max(1, int(search_cfg.get("adults", 1) or 1))
+    children = max(0, int(search_cfg.get("children", 0) or 0))
+
+    strategies = history_engine.get_smart_strategies(
+        origin=eff_origin,
+        destination=eff_dest,
+        allowed_origins=configured_origins,
+        allowed_destinations=configured_dest_codes if eff_dest == "ALL" else None,
+        max_jumps=eff_max_jumps,
+        year_month=year_month,
+        only_cheaper=only_cheaper,
+        adults=adults,
+        children=children,
+        limit=160,
+    )
+
+    # Se ainda não há estratégias persistidas, gera rapidamente a partir do banco local (0 chamadas de rede)
+    if not strategies and not smart_router.get_status().get("is_running") and configured_dest_codes:
+        target_dests = [eff_dest] if eff_dest != "ALL" else configured_dest_codes
+        target_origs = [eff_origin] if eff_origin != "ALL" else configured_origins
+        strategies = smart_router.run_configured_18m_scan(
+            cfg=cfg,
+            origins_override=target_origs,
+            destinations_override=target_dests,
+            max_jumps_override=eff_max_jumps,
+            fetch_live=False,
+        )
+        if year_month and year_month.upper() != "ALL":
+            strategies = [s for s in strategies if s.get("year_month") == year_month]
+        if only_cheaper:
+            strategies = [s for s in strategies if s.get("is_cheaper_than_direct")]
+
+    # Monta comparativo mensal (Direto vs Melhor Jump) ao longo dos 18 meses
+    monthly_map: dict[str, dict[str, Any]] = {}
+    for s in strategies:
+        ym = s.get("year_month") or ""
+        if not ym:
+            continue
+        cur = monthly_map.get(ym)
+        sav = float(s.get("net_savings_brl") if s.get("net_savings_brl") is not None else (s.get("net_savings") or 0.0))
+        tot = float(s.get("total_price_brl") or s.get("total_price") or 0.0)
+        base = s.get("baseline_price_brl") if s.get("baseline_price_brl") is not None else s.get("baseline_price")
+        if cur is None or sav > cur["best_savings"] or (sav == cur["best_savings"] and tot < cur["best_jump_price"]):
+            monthly_map[ym] = {
+                "year_month": ym,
+                "month_name": s.get("month_name") or ym,
+                "best_jump_price": round(tot, 2),
+                "direct_price": round(float(base), 2) if base is not None else None,
+                "best_savings": round(sav, 2),
+                "best_savings_pct": float(s.get("savings_pct") or 0.0),
+                "best_path": s.get("path_label"),
+                "destination": s.get("destination"),
+                "jumps": int(s.get("jumps") or 1),
+                "is_cheaper": bool(s.get("is_cheaper_than_direct")),
+                "count": (cur["count"] + 1) if cur else 1,
+            }
+        else:
+            cur["count"] += 1
+
+    monthly_comparison = sorted(monthly_map.values(), key=lambda x: x["year_month"])
+    cheaper_list = [s for s in strategies if s.get("is_cheaper_than_direct")]
+    best_strategy = cheaper_list[0] if cheaper_list else (strategies[0] if strategies else None)
+    optimized_dests = sorted({s.get("destination") for s in cheaper_list if s.get("destination")})
+
+    return {
+        "origin": eff_origin,
+        "destination": eff_dest,
+        "max_jumps": eff_max_jumps,
+        "config": sr_cfg,
+        "status": smart_router.get_status(),
+        "summary": {
+            "total_strategies": len(strategies),
+            "cheaper_count": len(cheaper_list),
+            "optimized_destinations_count": len(optimized_dests),
+            "optimized_destinations": optimized_dests,
+            "best_savings_amount": round(float(best_strategy.get("net_savings_brl") or best_strategy.get("net_savings") or 0.0), 2) if best_strategy else 0.0,
+            "best_savings_pct": float(best_strategy.get("savings_pct") or 0.0) if best_strategy else 0.0,
+            "best_path": best_strategy.get("path_label") if best_strategy else None,
+            "best_month": best_strategy.get("month_name") if best_strategy else None,
+            "months_covered": len(monthly_comparison),
+        },
+        "monthly_comparison": monthly_comparison,
+        "strategies": strategies,
+    }
+
+
+@app.post("/api/strategies/scan")
+async def trigger_smart_strategies_scan(req: SmartStrategyScanRequest, background_tasks: BackgroundTasks):
+    """
+    Dispara análise inteligente de Estratégias & Jumps (18 meses) para destinos configurados.
+    - fetch_live=False: executa instantaneamente sobre todo o histórico SQLite.
+    - fetch_live=True: busca pernas intermediárias faltantes ao vivo (Google Flights + Kiwi) em background.
+    """
+    cfg = load_config()
+    kiwi_provider.api_key = cfg.get("providers", {}).get("kiwi_api_key", "").strip()
+    search_cfg = cfg.setdefault("search", {})
+    sr_cfg = normalize_smart_routing_config(search_cfg.get("smart_routing"))
+
+    if req.max_jumps is not None:
+        sr_cfg["max_jumps"] = max(1, min(3, int(req.max_jumps)))
+    if req.transfer_buffer_days is not None:
+        sr_cfg["transfer_buffer_days"] = max(0, min(4, int(req.transfer_buffer_days)))
+    if req.preferred_hubs is not None:
+        sr_cfg["preferred_hubs"] = [
+            c.strip().upper() for c in req.preferred_hubs if c and IATA_CODE_RE.match(c.strip().upper())
+        ]
+
+    if req.save_preferences:
+        search_cfg["smart_routing"] = sr_cfg
+        save_config(cfg)
+
+    origins_override = (
+        [req.origin.strip().upper()]
+        if (req.origin and req.origin.strip().upper() != "ALL")
+        else _get_configured_origins(search_cfg)
+    )
+    dests_override = [d.strip().upper() for d in req.destinations if d and d.strip()] if req.destinations else None
+
+    if not req.fetch_live:
+        found = smart_router.run_configured_18m_scan(
+            cfg=cfg,
+            origins_override=origins_override,
+            destinations_override=dests_override,
+            max_jumps_override=sr_cfg["max_jumps"],
+            transfer_buffer_override=sr_cfg["transfer_buffer_days"],
+            preferred_hubs_override=sr_cfg["preferred_hubs"],
+            fetch_live=False,
+        )
+        cheaper = sum(1 for s in found if s.get("is_cheaper_than_direct"))
+        return {
+            "status": "completed",
+            "is_running": False,
+            "strategies_found": len(found),
+            "cheaper_count": cheaper,
+            "max_jumps": sr_cfg["max_jumps"],
+            "message": f"Análise instantânea concluída: {len(found)} estratégias ({cheaper} mais baratas que o direto).",
+        }
+
+    if smart_router.get_status().get("is_running"):
+        return {"status": "running", "is_running": True, "message": "Garimpo de estratégias já está em andamento."}
+
+    background_tasks.add_task(
+        smart_router.run_configured_18m_scan,
+        cfg,
+        origins_override,
+        dests_override,
+        sr_cfg["max_jumps"],
+        sr_cfg["transfer_buffer_days"],
+        sr_cfg["preferred_hubs"],
+        True,
+    )
+    return {
+        "status": "started",
+        "is_running": True,
+        "max_jumps": sr_cfg["max_jumps"],
+        "message": f"Garimpo inteligente 18M iniciado (até {sr_cfg['max_jumps']} salto(s))!",
+    }
+
+
+@app.get("/api/strategies/status")
+async def get_smart_strategies_status():
+    """Retorna progresso em tempo real do motor de Estratégias & Jumps."""
+    return smart_router.get_status()
+
+
+@app.post("/api/strategies/stop")
+async def stop_smart_strategies():
+    """Interrompe a execução em andamento do motor de Estratégias & Jumps."""
+    return smart_router.stop()
+
+
+@app.post("/api/search/advanced/start")
+async def start_advanced_search(req: AdvancedSearchRequest):
+    """Executa busca avançada (Flexível/Matriz, Combo Multi-Salto ou Open-Jaw) retornando seed imediato."""
+    cfg = load_config()
+    kiwi_provider.api_key = cfg.get("providers", {}).get("kiwi_api_key", "").strip()
+    return adv_search_engine.start_search(req)
+
+
+@app.get("/api/search/advanced/status")
+async def get_advanced_search_status():
+    """Retorna o estado, resultados, matriz, combos e validação da busca avançada atual."""
+    return adv_search_engine.get_state()
+
+
+@app.post("/api/search/advanced/stop")
+async def stop_advanced_search():
+    """Interrompe a busca avançada ao vivo em execução."""
+    return adv_search_engine.stop()
+
+
+def start_server(host: str = "127.0.0.1", port: int = 8000):
+    """Inicia o servidor Uvicorn."""
+    uvicorn.run(app, host=host, port=port, log_level="info")
+
+
+if __name__ == "__main__":
+    cfg = load_config()
+    env_port = os.environ.get("PORT")
+    host = os.environ.get("HOST") or ("0.0.0.0" if env_port else cfg.get("server", {}).get("host", "127.0.0.1"))
+    port = int(env_port) if env_port else int(cfg.get("server", {}).get("port", 8000))
+    start_server(host=host, port=port)

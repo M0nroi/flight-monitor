@@ -1,0 +1,572 @@
+export type OriginFilter = string;
+
+export type SortMode = "smart_score" | "price" | "duration" | "discount";
+export type StopsFilter = "all" | "direct" | "one_stop";
+export type ProviderFilter = "all" | "Google Flights" | "Kiwi";
+
+export interface DynamicFiltersState {
+  sortBy: SortMode;
+  stops: StopsFilter;
+  provider: ProviderFilter;
+  searchQuery: string;
+  perPerson: boolean;
+  selectedMonth: string | null;
+}
+
+export interface DestinationConfig {
+  code: string;
+  name: string;
+  alt_airports?: string[];
+  alert_price_threshold?: number | null;
+  trip_type?: string;
+  min_stay_days?: number;
+  max_stay_days?: number;
+}
+
+export interface SmartRoutingConfig {
+  enabled: boolean;
+  max_jumps: number; // Padrão: 1 (1..3)
+  include_in_18m_scan: boolean;
+  min_savings_amount: number;
+  min_savings_pct: number;
+  transfer_buffer_days: number;
+  max_hubs_per_hop: number;
+  max_months_live: number;
+  preferred_hubs: string[];
+  include_ground_tips: boolean;
+  include_positioning: boolean;
+}
+
+export interface AppConfig {
+  search: {
+    origin: string;
+    origins?: string[];
+    available_origins?: { code: string; name: string }[];
+    destinations: DestinationConfig[];
+    default_trip_type: string;
+    departure_start_date: string;
+    departure_end_date: string;
+    default_min_stay_days: number;
+    default_max_stay_days: number;
+    adults: number;
+    children: number;
+    infants_on_lap: number;
+    carry_on_bags: number;
+    checked_bags: number;
+    seat_type: string;
+    max_stops: number | null;
+    currency: string;
+    min_discount_percent_deal: number;
+    smart_routing?: SmartRoutingConfig;
+  };
+  monitoring?: {
+    enabled: boolean;
+    interval_minutes: number;
+    sound_alert?: boolean;
+  };
+  notifications?: {
+    telegram?: { enabled: boolean; bot_token: string; chat_id: string };
+    whatsapp?: { enabled: boolean; webhook_url: string; phone_number: string };
+  };
+  providers?: {
+    google_flights?: boolean;
+    kiwi_api_key?: string;
+  };
+}
+
+export interface RouteDecision {
+  verdict: "COMPRAR_AGORA" | "MONITORAR" | "AGUARDAR";
+  label: string;
+  current_ref_price: number;
+  live_min_price: number | null;
+  historical_min_price: number | null;
+  median_price: number;
+  p10_price: number | null;
+  p25_price: number | null;
+  alert_price: number | null;
+  discount_vs_median_pct: number;
+  reason: string;
+}
+
+export interface FlightRecord {
+  id?: number;
+  origin: string;
+  destination: string;
+  route?: string;
+  departure_date: string;
+  departure_time?: string;
+  return_date?: string | null;
+  trip_type?: string;
+  price: number;
+  price_brl?: number;
+  price_per_person?: number;
+  smart_score?: number;
+  is_cheapest?: boolean;
+  is_best_value?: boolean;
+  is_error_fare?: boolean;
+  currency?: string;
+  airlines: string;
+  stops: number;
+  duration_minutes: number;
+  adults: number;
+  children: number;
+  infants_on_lap?: number;
+  carry_on_bags: number;
+  checked_bags: number;
+  seat_type?: string;
+  provider: string;
+  is_deal?: number | boolean;
+  deal_type?: string | null;
+  historical_discount?: number | null;
+  found_at?: string;
+  google_link?: string;
+  kiwi_link?: string;
+  skyscanner_link?: string;
+  kayak_link?: string;
+  provider_link?: string;
+  deep_link?: string;
+  data_validated?: boolean;
+}
+
+export interface MonthlyStat {
+  year_month: string;
+  month_name: string;
+  origin?: string;
+  destination?: string;
+  total_samples: number;
+  min_price: number | null;
+  avg_price: number | null;
+  max_price: number | null;
+  cheapest_provider: string;
+  cheapest_airline: string;
+  cheapest_date?: string;
+  cheapest_return_date?: string | null;
+  savings_vs_other_months?: number;
+  savings_pct?: number;
+  google_link?: string;
+  kiwi_link?: string;
+  skyscanner_link?: string;
+  kayak_link?: string;
+  provider_link?: string;
+  data_validated?: boolean;
+}
+
+export interface RouteStats {
+  total_samples: number;
+  min_price: number | null;
+  avg_price: number | null;
+  max_price: number | null;
+  median_price: number | null;
+  p10_price: number | null;
+  p25_price: number | null;
+  live_min_price: number | null;
+  decision?: RouteDecision | null;
+  cheapest_provider: string;
+  cheapest_airline: string;
+  cheapest_flight?: FlightRecord | null;
+}
+
+export interface DestinationOverviewItem {
+  code: string;
+  name: string;
+  alt_airports?: string[];
+  trip_type?: string;
+  min_price: number | null;
+  avg_price: number | null;
+  median_price: number | null;
+  p10_price?: number | null;
+  live_min_price?: number | null;
+  decision?: RouteDecision | null;
+  cheapest_provider: string;
+  cheapest_airline: string;
+  cheapest_flight?: FlightRecord | null;
+  smart_score?: number | null;
+  total_samples: number;
+  best_month?: MonthlyStat | null;
+}
+
+export type OverviewMap = Record<string, DestinationOverviewItem>;
+
+export interface CountryCitySummary {
+  code: string;
+  name: string;
+  min_price: number | null;
+  median_price: number | null;
+  avg_price: number | null;
+  airline: string;
+  provider: string;
+  total_samples: number;
+  decision?: RouteDecision | null;
+}
+
+export interface CountryRankingItem {
+  rank: number | "--";
+  badge: string;
+  country: string;
+  flag: string;
+  min_price: number | null;
+  avg_price: number | null;
+  median_price: number | null;
+  cheapest_destination?: {
+    code: string;
+    airport_code?: string;
+    name: string;
+    price: number;
+    airline: string;
+    provider: string;
+    origin: string;
+    decision?: RouteDecision | null;
+  } | null;
+  cheapest_flight?: FlightRecord | null;
+  best_month?: MonthlyStat | null;
+  cities: CountryCitySummary[];
+  total_cities: number;
+  total_samples: number;
+  has_data: boolean;
+}
+
+export interface CountryRankingsResponse {
+  origin: string;
+  available_origins: { code: string; name: string }[];
+  total_countries: number;
+  smart_insights: string[];
+  rankings: CountryRankingItem[];
+}
+
+export interface DestinationDetailResponse {
+  destination: string;
+  airports_included: string[];
+  origin: string;
+  trip_type?: string;
+  alert_price_threshold?: number | null;
+  stats: RouteStats;
+  decision?: RouteDecision | null;
+  best_month?: MonthlyStat | null;
+  monthly_stats: MonthlyStat[];
+  flights: FlightRecord[];
+  trends: {
+    departure_date: string;
+    min_price: number;
+    avg_price: number;
+    sample_return?: string | null;
+  }[];
+  smart_strategies?: SmartStrategyItem[];
+  smart_routing_config?: SmartRoutingConfig;
+  validation?: {
+    is_valid: boolean;
+    checked_count: number;
+    valid_count: number;
+    valid_links_pct: number;
+    passengers_synced: boolean;
+    duplicates_found: number;
+    warnings: string[];
+    checked_at: string;
+  };
+  search_params: {
+    adults: number;
+    children: number;
+    carry_on_bags: number;
+    checked_bags: number;
+    seat_type: string;
+  };
+}
+
+export interface ScanStatus {
+  is_running: boolean;
+  current_destination: string;
+  completed: number;
+  total: number;
+  progress: number;
+  last_run: string | null;
+  error: string | null;
+}
+
+export interface MonitorStatus {
+  enabled: boolean;
+  interval_minutes: number;
+  last_auto_trigger: string | null;
+}
+
+export interface ValidationReport {
+  status: "ok" | "warning";
+  is_valid: boolean;
+  valid_links_pct: number;
+  checked_items: number;
+  valid_items: number;
+  duplicates_found: number;
+  passengers_synced: boolean;
+  warnings: string[];
+  missing_origins_pending_scan: string[];
+  database: {
+    total_records: number;
+    active_routes_records: number;
+    records_by_origin: Record<string, number>;
+    records_by_provider: Record<string, number>;
+    invalid_price_records: number;
+    last_record_at: string | null;
+  };
+  providers: {
+    google_flights: { enabled: boolean; status: string };
+    kiwi_graphql: { enabled: boolean; status: string };
+  };
+  active_filter_summary: {
+    origins: string[];
+    destinations_count: number;
+    airports_monitored: string[];
+    adults: number;
+    children: number;
+    carry_on_bags: number;
+    checked_bags: number;
+    seat_type: string;
+  };
+  checked_at: string;
+}
+
+export type WorkspaceId = "search" | "strategies" | "deals" | "countries" | "destinations";
+export type AdvancedSearchMode = "flexible" | "hub_combo" | "open_jaw";
+
+export interface GroundTip {
+  leg_index?: number;
+  from?: string;
+  to?: string;
+  mode: string;
+  duration_hint: string;
+  est_cost_brl: number;
+  note: string;
+}
+
+export interface SmartStrategyLeg extends FlightRecord {
+  ground_alternative?: GroundTip;
+}
+
+export interface SmartStrategyItem {
+  id: string;
+  origin: string;
+  destination: string;
+  hub: string;
+  hubs: string[];
+  path_nodes: string[];
+  path_label: string;
+  jumps: number;
+  tickets_count: number;
+  strategy_type: string;
+  strategy_label: string;
+  year_month: string;
+  month_name: string;
+  trip_type: string;
+  departure_date: string;
+  return_date?: string | null;
+  transfer_buffer_days: number;
+  currency: string;
+  combo_total_price: number;
+  total_price: number;
+  total_price_brl: number;
+  price_per_person?: number;
+  baseline_price: number | null;
+  baseline_price_brl?: number | null;
+  baseline_flight?: FlightRecord | null;
+  net_savings: number;
+  net_savings_brl?: number;
+  savings_pct: number;
+  is_cheaper_than_direct: boolean;
+  meets_savings_threshold?: boolean;
+  total_duration_minutes?: number;
+  total_stops?: number;
+  smart_score?: number;
+  adults?: number;
+  children?: number;
+  legs: SmartStrategyLeg[];
+  leg1?: SmartStrategyLeg | null;
+  leg2?: SmartStrategyLeg | null;
+  ground_tips?: GroundTip[];
+  google_multicity_link?: string;
+  kayak_multicity_link?: string;
+  found_at?: string;
+  updated_at?: string;
+}
+
+export interface MonthlyJumpComparison {
+  year_month: string;
+  month_name: string;
+  best_jump_price: number;
+  direct_price: number | null;
+  best_savings: number;
+  best_savings_pct: number;
+  best_path: string;
+  destination: string;
+  jumps: number;
+  is_cheaper: boolean;
+  count: number;
+}
+
+export interface SmartStrategiesStatus {
+  is_running: boolean;
+  mode: string;
+  max_jumps: number;
+  current_task: string;
+  completed: number;
+  total: number;
+  progress: number;
+  strategies_found: number;
+  cheaper_count: number;
+  best_savings: number;
+  last_run: string | null;
+  error: string | null;
+}
+
+export interface SmartStrategiesResponse {
+  origin: string;
+  destination: string;
+  max_jumps: number;
+  config: SmartRoutingConfig;
+  status: SmartStrategiesStatus;
+  summary: {
+    total_strategies: number;
+    cheaper_count: number;
+    optimized_destinations_count: number;
+    optimized_destinations: string[];
+    best_savings_amount: number;
+    best_savings_pct: number;
+    best_path: string | null;
+    best_month: string | null;
+    months_covered: number;
+  };
+  monthly_comparison: MonthlyJumpComparison[];
+  strategies: SmartStrategyItem[];
+}
+
+export interface AdvancedSearchRequest {
+  mode: AdvancedSearchMode;
+  origins: string[];
+  destinations: string[];
+  open_jaw_return_origins: string[];
+  trip_type: "round-trip" | "one-way";
+  dep_start: string;
+  dep_end: string;
+  exact_return_date: string | null;
+  min_stay_days: number;
+  max_stay_days: number;
+  weekdays_only: number[] | null;
+  adults: number;
+  children: number;
+  infants_on_lap: number;
+  carry_on_bags: number;
+  checked_bags: number;
+  seat_type: string;
+  max_stops: number | null;
+  max_price: number | null;
+  quote_currency: "BRL" | "USD" | "EUR";
+  providers: string[];
+  fetch_live: boolean;
+  max_live_combinations: number;
+  max_jumps?: number;
+  transfer_buffer_days?: number;
+  preferred_hubs?: string[];
+  scan_18_months?: boolean;
+  include_positioning?: boolean;
+}
+
+export interface MatrixCell {
+  departure_date: string;
+  destination: string;
+  origin: string;
+  return_date?: string | null;
+  min_price: number;
+  min_price_brl?: number;
+  currency?: string;
+  airline: string;
+  provider: string;
+  smart_score?: number;
+  google_link?: string;
+  kiwi_link?: string;
+  provider_link?: string;
+}
+
+export interface HubComboItem {
+  id?: string;
+  origin: string;
+  hub: string;
+  hubs?: string[];
+  path_nodes?: string[];
+  path_label?: string;
+  jumps?: number;
+  tickets_count?: number;
+  strategy_type?: string;
+  strategy_label?: string;
+  year_month?: string;
+  month_name?: string;
+  destination: string;
+  departure_date: string;
+  return_date?: string | null;
+  transfer_buffer_days?: number;
+  currency: string;
+  combo_total_price: number;
+  baseline_price: number | null;
+  baseline_flight?: FlightRecord | null;
+  net_savings: number;
+  savings_pct: number;
+  is_cheaper_than_direct: boolean;
+  smart_score?: number;
+  legs?: SmartStrategyLeg[];
+  leg1: SmartStrategyLeg;
+  leg2: SmartStrategyLeg;
+  ground_tips?: GroundTip[];
+  google_multicity_link?: string;
+  kayak_multicity_link?: string;
+}
+
+export interface OpenJawComboItem {
+  origin: string;
+  city_in: string;
+  city_out: string;
+  departure_date: string;
+  return_date: string;
+  currency: string;
+  total_price: number;
+  roundtrip_reference_price: number | null;
+  savings_vs_roundtrip: number;
+  outbound: FlightRecord;
+  inbound: FlightRecord;
+  google_multicity_link: string;
+  kayak_multicity_link: string;
+  links_validated: boolean;
+}
+
+export interface AdvancedSearchResponse {
+  is_running: boolean;
+  mode: AdvancedSearchMode;
+  quote_currency: "BRL" | "USD" | "EUR";
+  fx_rates: Record<string, number>;
+  progress: number;
+  completed: number;
+  total: number;
+  status_text: string;
+  error: string | null;
+  results: FlightRecord[];
+  matrix: MatrixCell[];
+  hub_combos: HubComboItem[];
+  open_jaw_combos: OpenJawComboItem[];
+  summary?: {
+    total_results: number;
+    min_price: number | null;
+    min_price_currency: string;
+    min_route: string | null;
+    best_score: number | null;
+    best_score_route: string | null;
+    error_fares_count: number;
+    hub_combos_count: number;
+    open_jaw_count: number;
+    best_combo_savings: number;
+  } | null;
+  validation?: {
+    is_valid: boolean;
+    checked_count: number;
+    valid_count: number;
+    valid_links_pct: number;
+    passengers_synced: boolean;
+    duplicates_found: number;
+    warnings: string[];
+    checked_at: string;
+  } | null;
+  last_run: string | null;
+}

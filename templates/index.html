@@ -1,0 +1,1559 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>FlyDeal • Motor de Promoções de Voos</title>
+  <!-- Tailwind CSS CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Chart.js CDN -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <!-- Lucide Icons -->
+  <script src="https://unpkg.com/lucide@latest"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            brand: { 50: '#eef2ff', 500: '#6366f1', 600: '#4f46e5', 700: '#4338ca' },
+            dark: { 800: '#1e293b', 850: '#172033', 900: '#0f172a', 950: '#020617' }
+          }
+        }
+      }
+    }
+  </script>
+  <style>
+    body { background-color: #0b0f19; color: #f8fafc; font-family: system-ui, -apple-system, sans-serif; }
+    .glass { background: rgba(30, 41, 59, 0.7); backdrop-filter: blur(12px); border: 1px solid rgba(255, 255, 255, 0.08); }
+    .badge-deal { background: linear-gradient(135deg, #ef4444, #f97316); }
+    .badge-record { background: linear-gradient(135deg, #10b981, #059669); }
+  </style>
+</head>
+<body class="min-h-screen pb-16">
+
+  <!-- TOPBAR -->
+  <header class="glass sticky top-0 z-40 border-b border-slate-800 px-6 py-4 flex flex-wrap items-center justify-between gap-4">
+    <div class="flex items-center gap-3">
+      <div class="w-10 h-10 rounded-xl bg-gradient-to-tr from-indigo-600 to-emerald-400 flex items-center justify-center text-white shadow-lg shadow-indigo-500/20">
+        <i data-lucide="plane-takeoff" class="w-6 h-6"></i>
+      </div>
+      <div>
+        <h1 class="text-xl font-bold tracking-tight text-white flex items-center gap-2">
+          FlyDeal <span class="text-xs px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 font-semibold border border-indigo-500/30">PROMO ENGINE</span>
+        </h1>
+        <p class="text-xs text-slate-400">Monitor Histórico de Preços • Google Flights & Kiwi (Busca Paralela)</p>
+      </div>
+    </div>
+
+    <!-- Status & Botões de Ação -->
+    <div class="flex items-center gap-3">
+      <div id="scan-status-pill" class="flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+        <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
+        <span id="scan-status-text">Pronto</span>
+      </div>
+
+      <button onclick="triggerScan()" id="btn-force-scan" class="flex items-center gap-2 px-4 py-2 rounded-lg bg-gradient-to-r from-indigo-600 to-indigo-500 hover:from-indigo-500 hover:to-indigo-600 text-white font-medium text-sm shadow-lg shadow-indigo-600/30 transition transform active:scale-95">
+        <i data-lucide="refresh-cw" id="scan-icon" class="w-4 h-4"></i>
+        <span>Forçar Novo Scan</span>
+      </button>
+
+      <button onclick="triggerRecommendationScan()" id="btn-recommendation-scan" class="flex items-center gap-2 px-4 py-2 rounded-lg bg-gradient-to-r from-emerald-600 to-teal-500 hover:from-emerald-500 hover:to-teal-600 text-white font-medium text-sm shadow-lg shadow-emerald-600/30 transition transform active:scale-95">
+        <i data-lucide="calendar-search" id="rec-scan-icon" class="w-4 h-4"></i>
+        <span>🗓️ Melhor Mês (18m)</span>
+      </button>
+
+      <button onclick="openConfigModal()" class="flex items-center gap-2 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-medium border border-slate-700 transition">
+        <i data-lucide="sliders-horizontal" class="w-4 h-4"></i>
+        <span>Parâmetros</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- BARRA DE PROGRESSO DO SCAN -->
+  <div id="scan-progress-container" class="hidden w-full bg-slate-900 border-b border-indigo-500/20 px-6 py-2">
+    <div class="max-w-7xl mx-auto flex items-center gap-4 text-xs text-slate-300">
+      <span class="text-indigo-400 font-bold flex items-center gap-1">
+        <i data-lucide="refresh-cw" class="w-3.5 h-3.5 animate-spin"></i>
+      </span>
+      <span id="scan-progress-label">Escaneando destinos...</span>
+      <div class="flex-1 bg-slate-800 h-2 rounded-full overflow-hidden">
+        <div id="scan-progress-bar" class="bg-gradient-to-r from-indigo-500 to-emerald-400 h-full w-0 transition-all duration-300"></div>
+      </div>
+      <span id="scan-progress-pct" class="font-bold text-indigo-400">0%</span>
+      <button onclick="stopScan()" id="btn-stop-scan" class="px-2.5 py-1 rounded-md bg-rose-500/20 hover:bg-rose-600 text-rose-300 hover:text-white border border-rose-500/30 text-xs font-semibold transition flex items-center gap-1 flex-shrink-0" title="Interromper varredura atual">
+        <i data-lucide="square" class="w-3 h-3"></i> Parar
+      </button>
+    </div>
+  </div>
+
+  <!-- BARRA DE PROGRESSO DA RECOMENDAÇÃO DE MELHOR MÊS -->
+  <div id="rec-progress-container" class="hidden w-full bg-slate-900 border-b border-emerald-500/20 px-6 py-2">
+    <div class="max-w-7xl mx-auto flex items-center gap-4 text-xs text-slate-300">
+      <span class="text-emerald-400 font-bold flex items-center gap-1">
+        <i data-lucide="calendar-search" class="w-3.5 h-3.5 animate-spin"></i> 🗓️
+      </span>
+      <span id="rec-progress-label">Analisando melhor mês (18 meses)...</span>
+      <div class="flex-1 bg-slate-800 h-2 rounded-full overflow-hidden">
+        <div id="rec-progress-bar" class="bg-gradient-to-r from-emerald-500 to-teal-400 h-full w-0 transition-all duration-300"></div>
+      </div>
+      <span id="rec-progress-pct" class="font-bold text-emerald-400">0%</span>
+      <button onclick="stopRecommendationScan()" id="btn-stop-rec-scan" class="px-2.5 py-1 rounded-md bg-rose-500/20 hover:bg-rose-600 text-rose-300 hover:text-white border border-rose-500/30 text-xs font-semibold transition flex items-center gap-1 flex-shrink-0" title="Interromper análise dos 18 meses">
+        <i data-lucide="square" class="w-3 h-3"></i> Parar
+      </button>
+    </div>
+  </div>
+
+  <main class="max-w-7xl mx-auto px-6 pt-6">
+
+    <!-- RESUMO DE ORIGEM E PARÂMETROS ATUAIS -->
+    <div class="glass rounded-2xl p-4 mb-6 flex flex-wrap items-center justify-between gap-4 text-sm">
+      <div class="flex flex-wrap items-center gap-6">
+        <div class="flex items-center gap-2">
+          <span class="text-slate-400 font-medium">Origem:</span>
+          <div class="inline-flex rounded-xl bg-slate-800/90 p-1 border border-slate-700/60 text-xs shadow-inner gap-1">
+            <button type="button" onclick="setOriginFilter('ALL')" id="filter-orig-all" class="px-3 py-1 rounded-lg font-bold transition text-slate-300 hover:text-white">
+              ✈️ Ambos (GRU + VCP)
+            </button>
+            <button type="button" onclick="setOriginFilter('GRU')" id="filter-orig-gru" class="px-3 py-1 rounded-lg font-bold transition bg-indigo-600 text-white shadow">
+              GRU (Guarulhos)
+            </button>
+            <button type="button" onclick="setOriginFilter('VCP')" id="filter-orig-vcp" class="px-3 py-1 rounded-lg font-bold transition text-slate-300 hover:text-white">
+              VCP (Viracopos)
+            </button>
+          </div>
+        </div>
+        <div class="flex items-center gap-2">
+          <span class="text-slate-400">Período:</span>
+          <span id="badge-period" class="font-medium text-slate-200">-- até --</span>
+        </div>
+        <div class="flex items-center gap-2">
+          <span class="text-slate-400">Passageiros:</span>
+          <span id="badge-passengers" class="font-medium text-slate-200">1 Adulto</span>
+        </div>
+        <div class="flex items-center gap-2">
+          <span class="text-slate-400">Bagagens:</span>
+          <span id="badge-bags" class="font-medium text-slate-200">1 Mala de Mão</span>
+        </div>
+      </div>
+      <div class="text-xs text-slate-400 flex items-center gap-2">
+        <i data-lucide="database" class="w-4 h-4 text-emerald-400"></i>
+        <span>Histórico Ativo: comparando Google Flights & Kiwi em paralelo</span>
+      </div>
+    </div>
+
+    <!-- ABAS POR DESTINO -->
+    <div class="flex items-center gap-2 border-b border-slate-800 overflow-x-auto pb-2 mb-6" id="destination-tabs">
+      <button onclick="switchTab('deals')" id="tab-deals" class="tab-btn flex items-center gap-2 px-4 py-2.5 rounded-xl font-semibold text-sm transition bg-indigo-600 text-white shadow-lg shadow-indigo-600/20 whitespace-nowrap flex-shrink-0">
+        <i data-lucide="flame" class="w-4 h-4 text-amber-300"></i>
+        <span>🔥 Todas as Promoções</span>
+        <span id="badge-deal-count" class="px-2 py-0.5 text-xs rounded-full bg-amber-400 text-slate-900 font-bold ml-1">0</span>
+      </button>
+
+      <button onclick="switchTab('countries')" id="tab-countries" class="tab-btn flex items-center gap-2 px-4 py-2.5 rounded-xl font-semibold text-sm transition bg-slate-800/80 text-slate-300 hover:bg-slate-700 hover:text-white border border-slate-700/50 whitespace-nowrap flex-shrink-0">
+        <i data-lucide="trophy" class="w-4 h-4 text-amber-400"></i>
+        <span>🌍 Ranking por País</span>
+      </button>
+      <!-- Abas dos destinos inseridas via JS -->
+    </div>
+
+    <!-- CONTEÚDO DA ABA SELECIONADA -->
+    <div id="tab-content">
+      <!-- Inserido dinamicamente -->
+    </div>
+
+  </main>
+
+  <!-- MODAL DE CONFIGURAÇÃO / PARÂMETROS -->
+  <div id="config-modal" class="fixed inset-0 z-50 hidden bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="glass bg-slate-900 border border-slate-700 rounded-2xl max-w-2xl w-full max-h-[90vh] overflow-y-auto p-6 shadow-2xl">
+      <div class="flex items-center justify-between border-b border-slate-800 pb-4 mb-5">
+        <h3 class="text-lg font-bold text-white flex items-center gap-2">
+          <i data-lucide="sliders" class="w-5 h-5 text-indigo-400"></i>
+          Configuração de Busca e Promoções
+        </h3>
+        <button onclick="closeConfigModal()" class="text-slate-400 hover:text-white">
+          <i data-lucide="x" class="w-6 h-6"></i>
+        </button>
+      </div>
+
+      <form id="config-form" onsubmit="saveConfig(event)" class="space-y-5 text-sm">
+        <!-- ROTA & DESTINOS -->
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div>
+            <label class="block text-slate-300 font-medium mb-1">Aeroporto Principal de Origem</label>
+            <select id="cfg-origin" class="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-white font-bold focus:border-indigo-500 focus:outline-none">
+              <option value="GRU">GRU - São Paulo (Guarulhos)</option>
+              <option value="VCP">VCP - Campinas (Viracopos)</option>
+            </select>
+          </div>
+          <div>
+            <label class="block text-slate-300 font-medium mb-1">Tipo Padrão de Viagem</label>
+            <select id="cfg-trip-type" class="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-white focus:border-indigo-500 focus:outline-none">
+              <option value="round-trip">Ida e Volta</option>
+              <option value="one-way">Só Ida</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- DESTINOS MONITORADOS -->
+        <div>
+          <label class="block text-slate-300 font-medium mb-1">Destinos Monitorados (Multi-Destinos)</label>
+          <div id="destinations-list" class="space-y-2 mb-2">
+            <!-- Gerado dinamicamente -->
+          </div>
+          <div class="flex gap-2">
+            <input type="text" id="new-dest-code" placeholder="Código (ex: MAD)" maxlength="3" class="w-24 bg-slate-800 border border-slate-700 rounded-lg px-3 py-1.5 text-white uppercase text-xs">
+            <input type="text" id="new-dest-name" placeholder="Nome (ex: Madri, Espanha)" class="flex-1 bg-slate-800 border border-slate-700 rounded-lg px-3 py-1.5 text-white text-xs">
+            <input type="number" id="new-dest-alert" placeholder="Teto R$" class="w-28 bg-slate-800 border border-slate-700 rounded-lg px-3 py-1.5 text-white text-xs">
+            <button type="button" onclick="addDestinationRow()" class="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-medium">Adicionar</button>
+          </div>
+        </div>
+
+        <!-- RANGE DE DATAS -->
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div>
+            <label class="block text-slate-300 font-medium mb-1">Data Início da Ida</label>
+            <input type="date" id="cfg-dep-start" required class="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-white focus:border-indigo-500 focus:outline-none">
+          </div>
+          <div>
+            <label class="block text-slate-300 font-medium mb-1">Data Fim da Ida</label>
+            <input type="date" id="cfg-dep-end" required class="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-white focus:border-indigo-500 focus:outline-none">
+          </div>
+        </div>
+
+        <!-- ESTADIA (PARA IDA E VOLTA) -->
+        <div class="grid grid-cols-2 gap-4">
+          <div>
+            <label class="block text-slate-300 font-medium mb-1">Estadia Mínima (dias)</label>
+            <input type="number" id="cfg-min-stay" min="1" max="60" class="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-white">
+          </div>
+          <div>
+            <label class="block text-slate-300 font-medium mb-1">Estadia Máxima (dias)</label>
+            <input type="number" id="cfg-max-stay" min="1" max="60" class="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-white">
+          </div>
+        </div>
+
+        <!-- PASSAGEIROS & BAGAGENS -->
+        <div class="border-t border-slate-800 pt-4">
+          <h4 class="text-xs uppercase tracking-wider text-slate-400 font-semibold mb-3">Passageiros & Bagagens</h4>
+          <div class="grid grid-cols-2 md:grid-cols-4 gap-3">
+            <div>
+              <label class="block text-xs text-slate-400 mb-1">Adultos (12+)</label>
+              <input type="number" id="cfg-adults" min="1" max="9" class="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-1.5 text-white">
+            </div>
+            <div>
+              <label class="block text-xs text-slate-400 mb-1">Crianças (2-11)</label>
+              <input type="number" id="cfg-children" min="0" max="6" class="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-1.5 text-white">
+            </div>
+            <div>
+              <label class="block text-xs text-slate-400 mb-1">Mala de Mão (10kg)</label>
+              <input type="number" id="cfg-carry-on" min="0" max="4" class="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-1.5 text-white">
+            </div>
+            <div>
+              <label class="block text-xs text-slate-400 mb-1">Mala Despachada (23kg)</label>
+              <input type="number" id="cfg-checked-bags" min="0" max="4" class="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-1.5 text-white">
+            </div>
+          </div>
+        </div>
+
+        <!-- CLASSE & CONEXÕES -->
+        <div class="grid grid-cols-2 gap-4">
+          <div>
+            <label class="block text-slate-300 font-medium mb-1">Classe de Cabine</label>
+            <select id="cfg-seat" class="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-white">
+              <option value="economy">Econômica</option>
+              <option value="premium-economy">Econômica Premium</option>
+              <option value="business">Executiva (Business)</option>
+              <option value="first">Primeira Classe</option>
+            </select>
+          </div>
+          <div>
+            <label class="block text-slate-300 font-medium mb-1">Paradas Máximas</label>
+            <select id="cfg-max-stops" class="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-white">
+              <option value="">Qualquer (Direto ou com conexão)</option>
+              <option value="0">Apenas Voos Diretos</option>
+              <option value="1">No máximo 1 parada</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- NOTIFICAÇÕES (TELEGRAM & WHATSAPP) -->
+        <div class="border-t border-slate-800 pt-4">
+          <h4 class="text-xs uppercase tracking-wider text-slate-400 font-semibold mb-3">Alertas Automáticos</h4>
+          <div class="space-y-3">
+            <div class="flex items-center gap-3">
+              <input type="checkbox" id="cfg-tg-enabled" class="rounded bg-slate-800 border-slate-700 text-indigo-600 focus:ring-0">
+              <label for="cfg-tg-enabled" class="text-slate-300">Ativar Notificações no Telegram</label>
+            </div>
+            <div class="grid grid-cols-2 gap-2 text-xs">
+              <input type="text" id="cfg-tg-token" placeholder="Bot Token Telegram" class="bg-slate-800 border border-slate-700 rounded-lg px-3 py-1.5 text-white">
+              <input type="text" id="cfg-tg-chat" placeholder="Chat ID Telegram" class="bg-slate-800 border border-slate-700 rounded-lg px-3 py-1.5 text-white">
+            </div>
+
+            <div class="flex items-center gap-3 pt-2">
+              <input type="checkbox" id="cfg-wa-enabled" class="rounded bg-slate-800 border-slate-700 text-indigo-600 focus:ring-0">
+              <label for="cfg-wa-enabled" class="text-slate-300">Ativar Webhook WhatsApp</label>
+            </div>
+            <div class="grid grid-cols-2 gap-2 text-xs">
+              <input type="text" id="cfg-wa-url" placeholder="URL Webhook (ex: https://api.z-api.io/...)" class="bg-slate-800 border border-slate-700 rounded-lg px-3 py-1.5 text-white">
+              <input type="text" id="cfg-wa-phone" placeholder="Número Destino com DDD" class="bg-slate-800 border border-slate-700 rounded-lg px-3 py-1.5 text-white">
+            </div>
+          </div>
+        </div>
+
+        <div class="border-t border-slate-800 pt-4 flex justify-end gap-3">
+          <button type="button" onclick="closeConfigModal()" class="px-4 py-2 rounded-lg bg-slate-800 text-slate-300 hover:bg-slate-700 font-medium">Cancelar</button>
+          <button type="submit" class="px-5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium shadow-lg shadow-indigo-600/30">Salvar Parâmetros</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script>
+    let currentConfig = null;
+    let activeTab = 'deals';
+    let currentOrigin = localStorage.getItem('flydeal_origin') || 'ALL';
+    let pollInterval = null;
+    let recPollInterval = null;
+
+    // Inicialização
+    document.addEventListener('DOMContentLoaded', async () => {
+      lucide.createIcons();
+      const savedTab = localStorage.getItem('flydeal_active_tab');
+      if (savedTab) activeTab = savedTab;
+
+      updateOriginButtons();
+      await loadConfig();
+      await loadTabContent();
+
+      // Checa status de ambas as varreduras imediatamente ao abrir ou atualizar a página (F5)
+      await checkScanStatus();
+      await checkRecommendationStatus();
+    });
+
+    function setOriginFilter(orig) {
+      currentOrigin = orig;
+      try {
+        localStorage.setItem('flydeal_origin', orig);
+      } catch (e) {}
+      updateOriginButtons();
+      preloadTabsOverview();
+      loadTabContent();
+    }
+
+    function updateOriginButtons() {
+      ['all', 'gru', 'vcp'].forEach(k => {
+        const btn = document.getElementById(`filter-orig-${k}`);
+        if (!btn) return;
+        const isAct = (k === 'all' && currentOrigin === 'ALL') || (k.toUpperCase() === currentOrigin);
+        if (isAct) {
+          btn.className = 'px-3 py-1 rounded-lg font-bold transition bg-indigo-600 text-white shadow';
+        } else {
+          btn.className = 'px-3 py-1 rounded-lg font-bold transition text-slate-300 hover:text-white';
+        }
+      });
+    }
+
+    async function loadConfig() {
+      try {
+        const res = await fetch('/api/config');
+        currentConfig = await res.json();
+        renderTopBadges();
+        renderTabs();
+        await preloadTabsOverview();
+      } catch (err) {
+        console.error("Erro ao carregar config:", err);
+      }
+    }
+
+    async function preloadTabsOverview() {
+      try {
+        const res = await fetch(`/api/overview?origin=${currentOrigin}`);
+        const overview = await res.json();
+        for (const [code, info] of Object.entries(overview)) {
+          const el = document.getElementById(`tab-price-${code}`);
+          if (el && info.min_price) {
+            el.innerText = `R$ ${info.min_price.toLocaleString('pt-BR', {minimumFractionDigits: 0})}`;
+            el.title = `Menor tarifa: R$ ${info.min_price.toLocaleString('pt-BR', {minimumFractionDigits: 2})} via ${info.cheapest_provider || 'Google Flights'} (${info.cheapest_airline || 'N/A'})`;
+          }
+        }
+      } catch (err) {
+        console.error("Erro ao pré-carregar visão geral dos destinos:", err);
+      }
+    }
+
+    function renderTopBadges() {
+      if (!currentConfig || !currentConfig.search) return;
+      const s = currentConfig.search;
+      document.getElementById('badge-period').innerText = `${s.departure_start_date} até ${s.departure_end_date}`;
+      
+      let passStr = `${s.adults} Adulto${s.adults > 1 ? 's' : ''}`;
+      if (s.children > 0) passStr += `, ${s.children} Criança${s.children > 1 ? 's' : ''}`;
+      document.getElementById('badge-passengers').innerText = passStr;
+
+      let bagStr = `${s.carry_on_bags} Mão`;
+      if (s.checked_bags > 0) bagStr += `, ${s.checked_bags} Despachada${s.checked_bags > 1 ? 's' : ''}`;
+      document.getElementById('badge-bags').innerText = bagStr;
+    }
+
+    function renderTabs() {
+      const container = document.getElementById('destination-tabs');
+      // Remove abas anteriores de destinos
+      const buttons = container.querySelectorAll('.dest-tab-btn');
+      buttons.forEach(b => b.remove());
+
+      const dealsBtn = document.getElementById('tab-deals');
+      if (dealsBtn) {
+        if (activeTab === 'deals') {
+          dealsBtn.className = 'tab-btn flex items-center gap-2 px-4 py-2.5 rounded-xl font-semibold text-sm transition bg-indigo-600 text-white shadow-lg shadow-indigo-600/20 whitespace-nowrap flex-shrink-0';
+        } else {
+          dealsBtn.className = 'tab-btn flex items-center gap-2 px-4 py-2.5 rounded-xl font-semibold text-sm transition bg-slate-800/80 text-slate-300 hover:bg-slate-700 hover:text-white border border-slate-700/50 whitespace-nowrap flex-shrink-0';
+        }
+      }
+
+      const countriesBtn = document.getElementById('tab-countries');
+      if (countriesBtn) {
+        if (activeTab === 'countries') {
+          countriesBtn.className = 'tab-btn flex items-center gap-2 px-4 py-2.5 rounded-xl font-semibold text-sm transition bg-indigo-600 text-white shadow-lg shadow-indigo-600/20 whitespace-nowrap flex-shrink-0';
+        } else {
+          countriesBtn.className = 'tab-btn flex items-center gap-2 px-4 py-2.5 rounded-xl font-semibold text-sm transition bg-slate-800/80 text-slate-300 hover:bg-slate-700 hover:text-white border border-slate-700/50 whitespace-nowrap flex-shrink-0';
+        }
+      }
+
+      if (!currentConfig || !currentConfig.search || !currentConfig.search.destinations) return;
+
+      currentConfig.search.destinations.forEach(dest => {
+        const isSelected = activeTab === dest.code;
+        const btn = document.createElement('button');
+        btn.onclick = () => switchTab(dest.code);
+        btn.id = `tab-${dest.code}`;
+        btn.className = isSelected
+          ? 'dest-tab-btn flex items-center gap-2 px-4 py-2.5 rounded-xl font-semibold text-sm transition bg-indigo-600 text-white shadow-lg shadow-indigo-600/20 whitespace-nowrap flex-shrink-0'
+          : 'dest-tab-btn flex items-center gap-2 px-4 py-2.5 rounded-xl font-medium text-sm transition bg-slate-800/80 text-slate-300 hover:bg-slate-700 hover:text-white border border-slate-700/50 whitespace-nowrap flex-shrink-0';
+        btn.innerHTML = `
+          <span>✈️ ${dest.code}</span>
+          <span class="text-xs ${isSelected ? 'text-indigo-200' : 'text-slate-400'}">(${dest.name.split(',')[0]})</span>
+          <span id="tab-price-${dest.code}" class="text-xs font-bold text-emerald-400">--</span>
+        `;
+        container.appendChild(btn);
+      });
+      lucide.createIcons();
+    }
+
+    function switchTab(tabId) {
+      activeTab = tabId;
+      try {
+        localStorage.setItem('flydeal_active_tab', tabId);
+      } catch (e) {}
+      document.querySelectorAll('#destination-tabs button').forEach(b => {
+        b.className = b.className.replace('bg-indigo-600 text-white shadow-lg shadow-indigo-600/20', 'bg-slate-800/80 text-slate-300 border-slate-700/50');
+      });
+      const activeBtn = document.getElementById(`tab-${tabId}`);
+      if (activeBtn) {
+        activeBtn.className = activeBtn.className.replace('bg-slate-800/80 text-slate-300 border-slate-700/50', 'bg-indigo-600 text-white shadow-lg shadow-indigo-600/20');
+      }
+      loadTabContent();
+    }
+
+    async function loadTabContent() {
+      const content = document.getElementById('tab-content');
+      content.innerHTML = '<div class="py-12 text-center text-slate-400"><i data-lucide="loader-2" class="w-8 h-8 animate-spin mx-auto mb-2 text-indigo-400"></i>Carregando voos e histórico...</div>';
+      lucide.createIcons();
+
+      if (activeTab === 'deals') {
+        await renderAllDealsView();
+      } else if (activeTab === 'countries') {
+        await renderCountryRankingsView();
+      } else {
+        await renderDestinationView(activeTab);
+      }
+    }
+
+    async function renderAllDealsView() {
+      try {
+        const res = await fetch(`/api/deals?origin=${currentOrigin}`);
+        const deals = await res.json();
+        document.getElementById('badge-deal-count').innerText = deals.length;
+
+        if (!deals || deals.length === 0) {
+          document.getElementById('tab-content').innerHTML = `
+            <div class="glass rounded-2xl p-12 text-center">
+              <div class="w-16 h-16 rounded-full bg-slate-800 flex items-center justify-center mx-auto mb-4 text-slate-500">
+                <i data-lucide="ticket-slash" class="w-8 h-8"></i>
+              </div>
+              <h3 class="text-lg font-bold text-slate-200">Nenhuma super promoção detectada ainda</h3>
+              <p class="text-sm text-slate-400 max-w-md mx-auto mt-1 mb-6">
+                Clique no botão "Forçar Novo Scan" para varrer os destinos e alimentar o motor de inteligência de preços.
+              </p>
+              <button onclick="triggerScan(true)" class="px-5 py-2.5 rounded-lg bg-indigo-600 text-white text-sm font-medium hover:bg-indigo-500 shadow-lg">
+                Iniciar Varredura Agora
+              </button>
+            </div>
+          `;
+          lucide.createIcons();
+          return;
+        }
+
+        const origText = currentOrigin === 'ALL' ? 'Todos (GRU + VCP)' : (currentOrigin === 'VCP' ? 'VCP (Viracopos)' : 'GRU (Guarulhos)');
+        const countryBanner = `
+          <div class="glass rounded-xl p-3.5 mb-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-gradient-to-r from-amber-950/20 via-slate-900 to-indigo-950/20 border border-amber-500/20">
+            <div class="flex items-center gap-2.5 text-xs">
+              <span class="text-lg">🌍</span>
+              <div>
+                <span class="font-bold text-white block">Comparativo de Preços por País Pesquisado (${origText})</span>
+                <span class="text-slate-400">Descubra se viajar para Portugal, Espanha, Itália, França ou EUA está mais em conta.</span>
+              </div>
+            </div>
+            <button onclick="switchTab('countries')" class="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold transition flex items-center gap-1.5 shadow-md flex-shrink-0">
+              <i data-lucide="trophy" class="w-3.5 h-3.5 text-amber-300"></i> Ver Tabela de Ranking por País
+            </button>
+          </div>
+        `;
+
+        let cardsHtml = '<div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5 mb-8">';
+        deals.forEach(deal => {
+          const discountBadge = deal.historical_discount ? `<span class="px-2 py-0.5 rounded-md text-xs font-bold bg-rose-500/20 text-rose-300 border border-rose-500/30">-${deal.historical_discount}%</span>` : '';
+          const dealBadge = deal.deal_type ? `<span class="px-2.5 py-1 rounded-full text-xs font-bold text-white shadow-sm ${deal.deal_type.includes('RECORDE') ? 'badge-record' : 'badge-deal'}">${deal.deal_type}</span>` : '';
+
+          cardsHtml += `
+            <div class="glass rounded-2xl p-5 hover:border-indigo-500/40 transition flex flex-col justify-between">
+              <div>
+                <div class="flex items-center justify-between gap-2 mb-3">
+                  <span class="text-xs font-bold px-2 py-0.5 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">${deal.origin} ➔ ${deal.destination}</span>
+                  ${dealBadge}
+                </div>
+                <div class="text-2xl font-black text-emerald-400 mb-1 flex items-baseline gap-2">
+                  R$ ${deal.price.toLocaleString('pt-BR', {minimumFractionDigits: 2})}
+                  ${discountBadge}
+                </div>
+                <div class="flex items-center gap-1.5 flex-wrap mb-2">
+                  <span class="px-2 py-0.5 rounded text-[11px] font-bold ${deal.provider === 'Kiwi' ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30' : 'bg-indigo-500/20 text-indigo-300 border border-indigo-500/30'} flex items-center gap-1">
+                    ${deal.provider === 'Kiwi' ? '🥝 Kiwi.com' : '<i data-lucide="globe" class="w-3 h-3"></i> Google Flights'}
+                  </span>
+                  <span class="text-xs text-slate-300 font-semibold">${deal.airlines}</span>
+                </div>
+                <div class="flex items-center gap-2 text-xs text-slate-400 mb-4 flex-wrap">
+                  <span class="px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700 font-medium">👥 ${deal.adults || 1} adt${deal.children ? ', ' + deal.children + ' chd' : ''}</span>
+                  <span class="px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700 font-medium">🧳 ${deal.carry_on_bags ? deal.carry_on_bags + ' mão' : ''}${deal.checked_bags ? ', ' + deal.checked_bags + ' desp.' : (deal.carry_on_bags ? '' : 'Sem mala')}</span>
+                  <span>• ${deal.stops === 0 ? 'Direto' : deal.stops + ' parada(s)'}</span>
+                </div>
+
+                <div class="space-y-1.5 text-xs text-slate-300 bg-slate-900/60 p-3 rounded-xl border border-slate-800 mb-4">
+                  <div class="flex justify-between">
+                    <span class="text-slate-400">📅 Ida:</span>
+                    <span class="font-medium">${deal.departure_date} (${deal.departure_time || '--:--'})</span>
+                  </div>
+                  ${deal.return_date ? `<div class="flex justify-between"><span class="text-slate-400">📅 Volta:</span><span class="font-medium">${deal.return_date}</span></div>` : ''}
+                  <div class="flex justify-between">
+                    <span class="text-slate-400">⏱️ Duração:</span>
+                    <span>${Math.floor(deal.duration_minutes/60)}h ${deal.duration_minutes%60}m</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="grid grid-cols-4 gap-1.5 pt-2 border-t border-slate-800">
+                <a href="${deal.kiwi_link || (deal.provider === 'Kiwi' ? deal.deep_link : '#')}" target="_blank" class="flex items-center justify-center gap-1 text-center py-2 px-1 rounded-lg ${deal.provider === 'Kiwi' ? 'bg-emerald-600 hover:bg-emerald-500 text-white font-bold ring-1 ring-emerald-400' : 'bg-emerald-600/30 hover:bg-emerald-600 text-emerald-200'} text-xs font-medium transition" title="Abrir na Kiwi com passageiros e bagagens">
+                  🥝 Kiwi
+                </a>
+                <a href="${deal.google_link}" target="_blank" class="flex items-center justify-center gap-1 text-center py-2 px-1 rounded-lg ${deal.provider === 'Google Flights' ? 'bg-indigo-600 hover:bg-indigo-500 text-white font-bold ring-1 ring-indigo-400' : 'bg-indigo-600/30 hover:bg-indigo-600 text-indigo-200'} text-xs font-medium transition" title="Abrir no Google Flights com ${deal.adults || 1} adultos e bagagens">
+                  <i data-lucide="external-link" class="w-3.5 h-3.5"></i> Google
+                </a>
+                <a href="${deal.skyscanner_link || '#'}" target="_blank" class="flex items-center justify-center gap-1 text-center py-2 px-1 rounded-lg bg-sky-600/30 hover:bg-sky-600 text-sky-200 text-xs font-medium transition" title="Abrir no Skyscanner com ${deal.adults || 1} adultos">
+                  <i data-lucide="plane" class="w-3.5 h-3.5"></i> Sky
+                </a>
+                <button onclick="shareWhatsApp('${deal.origin}', '${deal.destination}', '${deal.price}', '${deal.departure_date}', '${deal.return_date || ''}', '${deal.provider === 'Kiwi' ? (deal.kiwi_link || deal.deep_link) : deal.google_link}')" class="flex items-center justify-center gap-1 py-2 px-1 rounded-lg bg-emerald-600/30 hover:bg-emerald-600 text-emerald-200 text-xs font-medium transition" title="Compartilhar no WhatsApp">
+                  <i data-lucide="share-2" class="w-3.5 h-3.5"></i> WA
+                </button>
+              </div>
+            </div>
+          `;
+        });
+        cardsHtml += '</div>';
+
+        document.getElementById('tab-content').innerHTML = `
+          ${countryBanner}
+          <div class="mb-4 flex items-center justify-between">
+            <h2 class="text-lg font-bold text-white flex items-center gap-2">
+              <i data-lucide="sparkles" class="w-5 h-5 text-amber-400"></i>
+              Radar de Super Promoções Encontradas
+            </h2>
+            <span class="text-xs text-slate-400">Classificadas pelo motor de inteligência histórica</span>
+          </div>
+          ${cardsHtml}
+        `;
+        lucide.createIcons();
+      } catch (err) {
+        console.error(err);
+      }
+    }
+
+    async function renderCountryRankingsView() {
+      try {
+        const res = await fetch(`/api/country-rankings?origin=${currentOrigin}`);
+        const data = await res.json();
+        const rankings = data.rankings || [];
+        const origLabel = data.origin === 'ALL' ? 'Comparando GRU (Guarulhos) + VCP (Viracopos)' : (data.origin === 'VCP' ? 'Viracopos (VCP - Campinas)' : 'Guarulhos (GRU - São Paulo)');
+
+        if (!rankings || rankings.length === 0) {
+          document.getElementById('tab-content').innerHTML = `
+            <div class="glass rounded-2xl p-12 text-center">
+              <div class="w-16 h-16 rounded-full bg-slate-800 flex items-center justify-center mx-auto mb-4 text-slate-500">
+                <i data-lucide="globe" class="w-8 h-8"></i>
+              </div>
+              <h3 class="text-lg font-bold text-white mb-2">Nenhum país com voos registrados</h3>
+              <p class="text-sm text-slate-400 mb-6">Inicie uma varredura para alimentar a base histórica e classificar os países.</p>
+              <button onclick="triggerScan(true)" class="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-sm transition">
+                Iniciar Varredura Agora
+              </button>
+            </div>
+          `;
+          lucide.createIcons();
+          return;
+        }
+
+        // Top 3 Podium
+        const top3 = rankings.filter(r => r.has_data).slice(0, 3);
+        let podiumHtml = '';
+        if (top3.length > 0) {
+          podiumHtml = `
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-4 mb-8">
+              ${top3.map((r, i) => {
+                const medals = ['🥇', '🥈', '🥉'];
+                const borderColors = [
+                  'border-amber-400/50 bg-gradient-to-b from-amber-950/30 via-slate-900 to-slate-900',
+                  'border-slate-400/40 bg-gradient-to-b from-slate-800/30 via-slate-900 to-slate-900',
+                  'border-amber-700/40 bg-gradient-to-b from-amber-950/20 via-slate-900 to-slate-900'
+                ];
+                const glow = i === 0 ? 'ring-2 ring-amber-400/30 shadow-2xl shadow-amber-500/10' : '';
+                const cf = r.cheapest_flight || {};
+                const bookingLink = cf.provider_link || cf.google_link || cf.kiwi_link || '#';
+                return `
+                  <div class="glass rounded-2xl p-5 border ${borderColors[i]} ${glow} flex flex-col justify-between">
+                    <div>
+                      <div class="flex items-center justify-between mb-3">
+                        <span class="text-2xl">${medals[i]}</span>
+                        <span class="px-2.5 py-0.5 rounded-full text-[11px] font-black uppercase tracking-wider ${i === 0 ? 'bg-amber-400 text-slate-900' : 'bg-slate-800 text-slate-300 border border-slate-700'}">
+                          ${r.badge}
+                        </span>
+                      </div>
+                      <div class="flex items-center gap-2.5 mb-1">
+                        <span class="text-3xl">${r.flag}</span>
+                        <div>
+                          <h3 class="text-lg font-black text-white leading-tight">${r.country}</h3>
+                          <span class="text-xs text-slate-400">${r.total_cities} cidades monitoradas</span>
+                        </div>
+                      </div>
+                      <div class="mt-4 pt-3 border-t border-slate-800/80">
+                        <span class="text-[11px] uppercase tracking-wider font-bold text-slate-400 block mb-0.5">Menor Preço no País</span>
+                        <div class="text-2xl font-black text-emerald-400">
+                          R$ ${r.min_price.toLocaleString('pt-BR', {minimumFractionDigits: 2})}
+                        </div>
+                        <div class="text-xs text-slate-300 mt-1 flex items-center justify-between">
+                          <span>Cidade campeã: <strong class="text-white">${r.cheapest_destination?.name || r.cheapest_destination?.code}</strong></span>
+                        </div>
+                        <div class="text-[11px] text-slate-400 mt-1 flex items-center justify-between">
+                          <span>Cia: <strong class="text-slate-200">${r.cheapest_destination?.airline || 'N/A'}</strong></span>
+                          <span class="px-1.5 py-0.2 rounded text-[10px] bg-indigo-500/20 text-indigo-300 font-bold">Origem: ${r.cheapest_destination?.origin || data.origin}</span>
+                        </div>
+                        ${r.best_month ? `
+                          <div class="mt-2.5 px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-[11px] text-emerald-300 flex items-center justify-between">
+                            <span>🗓️ Melhor Época:</span>
+                            <span class="font-bold">${r.best_month.month_name}</span>
+                          </div>
+                        ` : ''}
+                      </div>
+                    </div>
+                    <div class="mt-4 pt-3 border-t border-slate-800/60 flex items-center gap-2">
+                      <a href="${bookingLink}" target="_blank" rel="noopener noreferrer" class="flex-1 text-center py-2 px-3 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-500 hover:from-emerald-500 hover:to-teal-600 text-white font-bold text-xs shadow-md transition">
+                        Ver Menor Oferta
+                      </a>
+                      <button onclick="switchTab('${r.cheapest_destination?.code}')" class="py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white font-semibold text-xs border border-slate-700 transition" title="Ver detalhes desta cidade">
+                        Detalhes
+                      </button>
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          `;
+        }
+
+        // Tabela Completa de Ranking
+        let tableRows = '';
+        rankings.forEach((r) => {
+          const rankBadge = r.rank === 1 ? '<span class="text-amber-400 font-black">#1 🥇</span>' :
+                            r.rank === 2 ? '<span class="text-slate-300 font-bold">#2 🥈</span>' :
+                            r.rank === 3 ? '<span class="text-amber-600 font-bold">#3 🥉</span>' :
+                            (r.has_data ? `<span class="font-mono text-slate-400">#${r.rank}</span>` : `<span class="text-slate-600 font-mono">--</span>`);
+
+          const cf = r.cheapest_flight || {};
+          const googleLink = cf.google_link || '#';
+          const kiwiLink = cf.kiwi_link || '#';
+          const skyscannerLink = cf.skyscanner_link || '#';
+          const kayakLink = cf.kayak_link || '#';
+
+          const cityPills = r.cities.map(c => `
+            <button onclick="switchTab('${c.code}')" class="px-2 py-0.5 rounded text-[11px] font-semibold transition ${c.min_price ? 'bg-indigo-500/10 text-indigo-300 border border-indigo-500/20 hover:bg-indigo-500/20' : 'bg-slate-800 text-slate-500 border border-slate-700/50'}" title="${c.name}: ${c.min_price ? 'R$ ' + c.min_price.toLocaleString('pt-BR', {minimumFractionDigits: 0}) : 'Sem dados'}">
+              ${c.code} ${c.min_price ? '<span class="text-emerald-400 text-[10px] font-bold">R$' + Math.round(c.min_price) + '</span>' : ''}
+            </button>
+          `).join(' ');
+
+          tableRows += `
+            <tr class="border-b border-slate-800/80 hover:bg-slate-800/40 transition">
+              <td class="py-4 px-4 text-center text-sm">${rankBadge}</td>
+              <td class="py-4 px-4">
+                <div class="flex items-center gap-2.5">
+                  <span class="text-2xl">${r.flag}</span>
+                  <div>
+                    <div class="font-bold text-white text-sm">${r.country}</div>
+                    <div class="flex items-center gap-1 mt-1 flex-wrap">${cityPills}</div>
+                  </div>
+                </div>
+              </td>
+              <td class="py-4 px-4">
+                ${r.has_data ? `
+                  <div class="text-lg font-black text-emerald-400">
+                    R$ ${r.min_price.toLocaleString('pt-BR', {minimumFractionDigits: 2})}
+                  </div>
+                  <div class="text-[11px] text-slate-400 mt-0.5">
+                    Média: R$ ${r.avg_price ? r.avg_price.toLocaleString('pt-BR', {minimumFractionDigits: 0}) : '--'}
+                  </div>
+                ` : `
+                  <span class="px-2 py-1 rounded text-xs bg-slate-800 text-slate-500 font-medium">Aguardando Varredura</span>
+                `}
+              </td>
+              <td class="py-4 px-4">
+                ${r.cheapest_destination ? `
+                  <div class="font-bold text-white text-xs">${r.cheapest_destination.name}</div>
+                  <div class="text-[11px] text-indigo-300 mt-0.5 flex items-center gap-1">
+                    <span class="px-1.5 py-0.2 rounded bg-indigo-500/20 font-bold">${r.cheapest_destination.origin || data.origin}</span>
+                    <span>${r.cheapest_destination.airline || 'N/A'}</span>
+                  </div>
+                ` : '<span class="text-slate-500 text-xs">--</span>'}
+              </td>
+              <td class="py-4 px-4">
+                ${r.best_month ? `
+                  <div class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-300 text-xs font-semibold">
+                    <i data-lucide="calendar" class="w-3 h-3"></i>
+                    ${r.best_month.month_name}
+                  </div>
+                  ${r.best_month.savings_pct ? `<div class="text-[10px] text-emerald-400 font-bold mt-0.5">-${r.best_month.savings_pct}% vs média</div>` : ''}
+                ` : '<span class="text-slate-500 text-xs">Aguardando dados</span>'}
+              </td>
+              <td class="py-4 px-4">
+                <div class="text-xs font-bold text-slate-200">${r.cheapest_destination?.provider || 'Google Flights'}</div>
+                <div class="text-[11px] text-slate-400 mt-0.5">${r.total_samples} amostras</div>
+              </td>
+              <td class="py-4 px-4 text-right">
+                ${r.has_data ? `
+                  <div class="flex items-center justify-end gap-1.5 flex-wrap">
+                    <a href="${googleLink}" target="_blank" rel="noopener noreferrer" class="px-2.5 py-1 rounded-md bg-indigo-600/30 hover:bg-indigo-600 text-indigo-300 hover:text-white border border-indigo-500/30 text-xs font-medium transition" title="Abrir Google Flights">
+                      Google
+                    </a>
+                    <a href="${kiwiLink}" target="_blank" rel="noopener noreferrer" class="px-2.5 py-1 rounded-md bg-emerald-600/30 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/30 text-xs font-medium transition" title="Abrir Kiwi.com">
+                      Kiwi
+                    </a>
+                    <a href="${skyscannerLink}" target="_blank" rel="noopener noreferrer" class="px-2 py-1 rounded-md bg-sky-600/30 hover:bg-sky-600 text-sky-300 hover:text-white border border-sky-500/30 text-xs font-medium transition" title="Skyscanner">
+                      Sky
+                    </a>
+                    <a href="${kayakLink}" target="_blank" rel="noopener noreferrer" class="px-2 py-1 rounded-md bg-amber-600/30 hover:bg-amber-600 text-amber-300 hover:text-white border border-amber-500/30 text-xs font-medium transition" title="Kayak">
+                      Kayak
+                    </a>
+                  </div>
+                ` : `
+                  <button onclick="triggerScan(true)" class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition">
+                    Escanear
+                  </button>
+                `}
+              </td>
+            </tr>
+          `;
+        });
+
+        document.getElementById('tab-content').innerHTML = `
+          <div class="mb-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div>
+              <div class="flex items-center gap-2 mb-1">
+                <span class="text-amber-400 text-lg">🏆</span>
+                <h2 class="text-xl font-black text-white">Ranking de Preços por País Pesquisado</h2>
+                <span class="px-2.5 py-0.5 rounded-full text-xs font-bold bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
+                  ${rankings.length} Países
+                </span>
+              </div>
+              <p class="text-xs text-slate-400">
+                Classificação em tempo real do país mais barato para o mais caro (${origLabel}).
+              </p>
+            </div>
+            <div class="flex items-center gap-2">
+              <button onclick="triggerScan(true)" class="btn-scan-trigger flex items-center gap-2 px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-bold transition">
+                <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
+                Atualizar Preços
+              </button>
+            </div>
+          </div>
+
+          ${podiumHtml}
+
+          <div class="glass rounded-2xl overflow-hidden border border-slate-800 shadow-xl mb-8">
+            <div class="px-5 py-4 border-b border-slate-800 flex items-center justify-between bg-slate-900/50">
+              <h3 class="text-sm font-bold text-white flex items-center gap-2">
+                <i data-lucide="table" class="w-4 h-4 text-indigo-400"></i>
+                Tabela Comparativa de Países Pesquisados
+              </h3>
+              <span class="text-xs text-slate-400">Ordenado pelo Menor Preço Absoluto</span>
+            </div>
+            <div class="overflow-x-auto">
+              <table class="w-full text-left border-collapse">
+                <thead>
+                  <tr class="border-b border-slate-800 text-[11px] uppercase tracking-wider font-extrabold text-slate-400 bg-slate-900/40">
+                    <th class="py-3 px-4 text-center w-14"># Pos</th>
+                    <th class="py-3 px-4">País & Cidades</th>
+                    <th class="py-3 px-4">Menor Preço</th>
+                    <th class="py-3 px-4">Cidade Campeã</th>
+                    <th class="py-3 px-4">Melhor Mês</th>
+                    <th class="py-3 px-4">Provedor</th>
+                    <th class="py-3 px-4 text-right">Links de Compra</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${tableRows}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        `;
+        lucide.createIcons();
+      } catch (err) {
+        console.error("Erro ao carregar ranking por país:", err);
+      }
+    }
+
+    async function renderDestinationView(destCode) {
+      try {
+        const res = await fetch(`/api/flights/${destCode}?origin=${currentOrigin}`);
+        const data = await res.json();
+
+        const stats = data.stats || {};
+        const flights = data.flights || [];
+        const trends = data.trends || [];
+        const bestMonth = data.best_month;
+        const monthlyStats = data.monthly_stats || [];
+        const searchParams = data.search_params || currentConfig?.search || {};
+
+        // Atualiza preço no botão da aba
+        const tabPriceEl = document.getElementById(`tab-price-${destCode}`);
+        if (tabPriceEl && stats.min_price) {
+          tabPriceEl.innerText = `R$ ${stats.min_price.toLocaleString('pt-BR', {minimumFractionDigits: 0})}`;
+        }
+
+        let bestMonthHtml = '';
+        const hasMultiMonthData = monthlyStats.length > 1;
+
+        if (bestMonth && hasMultiMonthData) {
+          // Dados de múltiplos meses disponíveis: exibe recomendação real
+          const savingsBadge = bestMonth.savings_pct ? `
+            <div class="text-right bg-slate-900/80 px-4 py-2.5 rounded-xl border border-emerald-500/20 flex-shrink-0">
+              <span class="text-[10px] uppercase font-bold text-slate-400 block tracking-wider">Economia Estimada</span>
+              <span class="text-xl font-black text-emerald-400">-${bestMonth.savings_pct}%</span>
+              <span class="text-[10px] text-slate-500 block">vs outros meses</span>
+            </div>
+          ` : '';
+
+          const monthlyComparisonPills = `
+            <div class="mt-4 pt-4 border-t border-slate-800/80">
+              <span class="text-[11px] font-semibold text-slate-400 block mb-2 uppercase tracking-wider">Comparativo de Preços por Mês (${monthlyStats.length} meses analisados)</span>
+              <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-2.5">
+                ${monthlyStats.map(m => {
+                  const isTop = m.year_month === bestMonth.year_month;
+                  return `
+                    <div class="p-3 rounded-xl border transition ${isTop ? 'bg-emerald-500/10 border-emerald-500/30 ring-1 ring-emerald-500/30' : 'bg-slate-900/60 border-slate-800'}">
+                      <div class="flex items-center justify-between text-xs font-bold mb-1">
+                        <span class="${isTop ? 'text-emerald-300' : 'text-slate-200'}">${m.month_name}</span>
+                        ${isTop ? '<span class="text-[9px] font-black uppercase px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">MELHOR</span>' : ''}
+                      </div>
+                      <div class="text-base font-black text-white">R$ ${m.min_price ? m.min_price.toLocaleString('pt-BR', {minimumFractionDigits: 0}) : '--'}</div>
+                      <div class="text-[10px] text-slate-400 mt-0.5 flex items-center justify-between">
+                        <span>Média: R$ ${m.avg_price ? m.avg_price.toLocaleString('pt-BR', {minimumFractionDigits: 0}) : '--'}</span>
+                        <span class="text-indigo-400 font-medium">${m.cheapest_provider}</span>
+                      </div>
+                      <div class="text-[9px] text-slate-500 mt-1">${m.total_samples} ofertas</div>
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            </div>
+          `;
+
+          bestMonthHtml = `
+            <div class="glass rounded-2xl p-5 mb-6 border border-emerald-500/30 bg-gradient-to-r from-emerald-950/30 via-slate-900 to-indigo-950/30 shadow-xl">
+              <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div class="flex items-start gap-3.5">
+                  <div class="w-12 h-12 rounded-xl bg-emerald-500/20 border border-emerald-500/30 flex items-center justify-center text-2xl flex-shrink-0 shadow-lg">
+                    🗓️
+                  </div>
+                  <div>
+                    <div class="flex items-center gap-2 mb-1 flex-wrap">
+                      <span class="text-[11px] uppercase tracking-wider font-extrabold text-emerald-400">Inteligência de Datas • ${monthlyStats.length} Meses Analisados</span>
+                      <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 flex items-center gap-1">
+                        <i data-lucide="award" class="w-3 h-3"></i> MELHOR MÊS PARA VIAJAR
+                      </span>
+                    </div>
+                    <h3 class="text-xl font-black text-white flex items-center gap-2">
+                      ${bestMonth.month_name}
+                      <span class="text-xs font-normal text-slate-400">(${bestMonth.total_samples} ofertas analisadas)</span>
+                    </h3>
+                    <p class="text-xs text-slate-300 mt-1">
+                      Menor tarifa encontrada: <strong class="text-emerald-400 text-sm">R$ ${bestMonth.min_price.toLocaleString('pt-BR', {minimumFractionDigits: 2})}</strong> via <strong class="${bestMonth.cheapest_provider === 'Kiwi' ? 'text-emerald-300' : 'text-indigo-300'}">${bestMonth.cheapest_provider === 'Kiwi' ? '🥝 Kiwi.com' : '🌐 Google Flights'}</strong> (${bestMonth.cheapest_airline}) • Média do mês: R$ ${bestMonth.avg_price.toLocaleString('pt-BR', {minimumFractionDigits: 2})}
+                    </p>
+                    <div class="mt-2.5 flex items-center gap-2 flex-wrap">
+                      <span class="text-[11px] text-slate-400">Comparar mês:</span>
+                      <a href="${bestMonth.kiwi_link || '#'}" target="_blank" class="px-2.5 py-1 rounded-lg ${bestMonth.cheapest_provider === 'Kiwi' ? 'bg-emerald-600 font-bold text-white ring-1 ring-emerald-400' : 'bg-emerald-600/30 text-emerald-200'} text-xs flex items-center gap-1 hover:bg-emerald-600 transition" title="Abrir melhor mês na Kiwi">
+                        🥝 Kiwi
+                      </a>
+                      <a href="${bestMonth.google_link}" target="_blank" class="px-2.5 py-1 rounded-lg ${bestMonth.cheapest_provider === 'Google Flights' ? 'bg-indigo-600 font-bold text-white ring-1 ring-indigo-400' : 'bg-indigo-600/30 text-indigo-200'} text-xs flex items-center gap-1 hover:bg-indigo-600 transition" title="Abrir melhor mês no Google Flights">
+                        <i data-lucide="external-link" class="w-3.5 h-3.5"></i> Google
+                      </a>
+                      <a href="${bestMonth.skyscanner_link || '#'}" target="_blank" class="px-2.5 py-1 rounded-lg bg-sky-600/30 text-sky-200 text-xs flex items-center gap-1 hover:bg-sky-600 transition" title="Abrir melhor mês no Skyscanner">
+                        <i data-lucide="plane" class="w-3.5 h-3.5"></i> Skyscanner
+                      </a>
+                    </div>
+                  </div>
+                </div>
+                <div class="flex flex-col sm:items-end gap-2 flex-shrink-0">
+                  ${savingsBadge}
+                  <button onclick="triggerRecommendationScan(true)" class="btn-rec-scan-trigger px-3 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/30 text-xs font-semibold flex items-center gap-1.5 transition shadow-sm" title="Forçar reanálise de 18 meses para atualizar histórico">
+                    <i data-lucide="refresh-cw" class="w-3 h-3 rec-scan-icon"></i>
+                    <span>Atualizar 18 Meses</span>
+                  </button>
+                </div>
+              </div>
+              ${monthlyComparisonPills}
+            </div>
+          `;
+        } else {
+          // Apenas 1 mês de dados ou nenhum: exibe CTA para rodar a recomendação
+          const currentMonthInfo = bestMonth ? `
+            <p class="text-xs text-slate-300 mt-1">
+              No período atual (${bestMonth.month_name}), a menor tarifa é <strong class="text-emerald-400">R$ ${bestMonth.min_price.toLocaleString('pt-BR', {minimumFractionDigits: 2})}</strong>.
+              Para descobrir se existe um mês mais barato nos próximos 18 meses, clique no botão ao lado.
+            </p>
+          ` : `
+            <p class="text-xs text-slate-300 mt-1">
+              Clique no botão para analisar os preços nos próximos 18 meses e descobrir o melhor mês para viajar.
+            </p>
+          `;
+
+          bestMonthHtml = `
+            <div class="glass rounded-2xl p-5 mb-6 border border-amber-500/30 bg-gradient-to-r from-amber-950/20 via-slate-900 to-slate-900 shadow-xl">
+              <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div class="flex items-start gap-3.5">
+                  <div class="w-12 h-12 rounded-xl bg-amber-500/20 border border-amber-500/30 flex items-center justify-center text-2xl flex-shrink-0 shadow-lg">
+                    🔍
+                  </div>
+                  <div>
+                    <div class="flex items-center gap-2 mb-1 flex-wrap">
+                      <span class="text-[11px] uppercase tracking-wider font-extrabold text-amber-400">Recomendação de Melhor Mês</span>
+                      <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                        DADOS INSUFICIENTES
+                      </span>
+                    </div>
+                    <h3 class="text-base font-bold text-white">
+                      Descubra o mês mais barato para viajar nos próximos 18 meses
+                    </h3>
+                    ${currentMonthInfo}
+                  </div>
+                </div>
+                <button onclick="triggerRecommendationScan(true)" class="btn-rec-scan-trigger flex items-center gap-2 px-5 py-3 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-500 hover:from-emerald-500 hover:to-teal-600 text-white font-bold text-sm shadow-lg shadow-emerald-600/30 transition transform active:scale-95 flex-shrink-0">
+                  <i data-lucide="calendar-search" class="w-5 h-5 rec-scan-icon"></i>
+                  <span>Analisar 18 Meses</span>
+                </button>
+              </div>
+            </div>
+          `;
+        }
+
+        const kpisHtml = `
+          <div class="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
+            <div class="glass rounded-xl p-4 flex flex-col justify-between">
+              <div>
+                <span class="text-xs text-slate-400 block mb-1">Menor Preço Atual</span>
+                <div class="text-2xl font-black text-emerald-400">
+                  ${stats.min_price ? 'R$ ' + stats.min_price.toLocaleString('pt-BR', {minimumFractionDigits: 2}) : '--'}
+                </div>
+              </div>
+              <div class="text-[11px] text-slate-400 mt-2 pt-2 border-t border-slate-800 flex items-center justify-between">
+                <span class="${stats.cheapest_provider === 'Kiwi' ? 'text-emerald-300 font-bold' : 'text-indigo-300 font-semibold'} flex items-center gap-1">
+                  ${stats.cheapest_provider === 'Kiwi' ? '🥝 Kiwi.com' : '<i data-lucide="globe" class="w-3 h-3 text-indigo-400"></i> Google Flights'}
+                </span>
+                <span class="text-slate-300 font-medium truncate max-w-[120px]">${stats.cheapest_airline || 'N/A'}</span>
+              </div>
+            </div>
+            <div class="glass rounded-xl p-4">
+              <span class="text-xs text-slate-400 block mb-1">Média Histórica</span>
+              <div class="text-2xl font-bold text-slate-200">
+                ${stats.avg_price ? 'R$ ' + stats.avg_price.toLocaleString('pt-BR', {minimumFractionDigits: 2}) : '--'}
+              </div>
+            </div>
+            <div class="glass rounded-xl p-4">
+              <span class="text-xs text-slate-400 block mb-1">Preço Mais Alto Registrado</span>
+              <div class="text-2xl font-bold text-rose-400/80">
+                ${stats.max_price ? 'R$ ' + stats.max_price.toLocaleString('pt-BR', {minimumFractionDigits: 2}) : '--'}
+              </div>
+            </div>
+            <div class="glass rounded-xl p-4">
+              <span class="text-xs text-slate-400 block mb-1">Total de Ofertas no Banco</span>
+              <div class="text-2xl font-bold text-indigo-400">
+                ${stats.total_samples || 0}
+              </div>
+            </div>
+          </div>
+        `;
+
+        // Gráfico de Tendência de Preço por Data
+        const chartContainer = `
+          <div class="glass rounded-2xl p-5 mb-8">
+            <div class="flex items-center justify-between mb-4">
+              <h3 class="text-sm font-bold text-slate-200 flex items-center gap-2">
+                <i data-lucide="line-chart" class="w-4 h-4 text-indigo-400"></i>
+                Tendência de Menor Preço por Data de Embarque
+              </h3>
+              <span class="text-xs text-slate-400">Identifique facilmente os dias mais baratos</span>
+            </div>
+            <div class="h-64 w-full">
+              <canvas id="priceTrendChart"></canvas>
+            </div>
+          </div>
+        `;
+
+        // Tabela de Ranking de Voos
+        let tableRows = '';
+        flights.forEach((f, idx) => {
+          const isCheapest = idx === 0;
+          const badge = f.is_deal ? `<span class="px-2 py-0.5 rounded text-[10px] font-bold text-white ${f.deal_type && f.deal_type.includes('RECORDE') ? 'badge-record' : 'badge-deal'}">${f.deal_type || 'PROMO'}</span>` : '';
+
+          tableRows += `
+            <tr class="border-b border-slate-800/80 hover:bg-slate-800/40 transition">
+              <td class="py-3 px-4 font-mono text-xs text-slate-400">#${idx + 1}</td>
+              <td class="py-3 px-4">
+                <div class="font-bold text-white">${f.departure_date}</div>
+                <div class="text-xs text-slate-400">${f.departure_time || '--:--'}</div>
+              </td>
+              <td class="py-3 px-4 font-medium text-slate-300">
+                ${f.return_date || '<span class="text-slate-500">Só Ida</span>'}
+              </td>
+              <td class="py-3 px-4">
+                <div class="font-bold text-white text-xs">${f.airlines}</div>
+                <div class="mt-1">
+                  ${f.provider === 'Kiwi' 
+                    ? `<span class="px-2 py-0.5 rounded text-[11px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 inline-flex items-center gap-1">🥝 Kiwi.com</span>`
+                    : `<span class="px-2 py-0.5 rounded text-[11px] font-bold bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 inline-flex items-center gap-1"><i data-lucide="globe" class="w-3 h-3 text-indigo-400"></i> Google Flights</span>`
+                  }
+                </div>
+              </td>
+              <td class="py-3 px-4">
+                <div class="text-xs font-semibold text-white">👥 ${f.adults || 1} adt${f.children ? ', ' + f.children + ' chd' : ''}</div>
+                <div class="text-[11px] text-slate-400 mt-0.5">🧳 ${f.carry_on_bags ? f.carry_on_bags + ' mão' : ''}${f.checked_bags ? ', ' + f.checked_bags + ' desp.' : (f.carry_on_bags ? '' : 'Sem mala')}</div>
+              </td>
+              <td class="py-3 px-4">
+                <span class="px-2 py-0.5 rounded text-xs ${f.stops === 0 ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30' : 'bg-slate-800 text-slate-400'}">
+                  ${f.stops === 0 ? 'Direto' : f.stops + ' parada'}
+                </span>
+              </td>
+              <td class="py-3 px-4 text-xs text-slate-400">
+                ${Math.floor(f.duration_minutes/60)}h ${f.duration_minutes%60}m
+              </td>
+              <td class="py-3 px-4 text-right">
+                <div class="font-black text-base ${isCheapest ? 'text-emerald-400' : 'text-white'}">
+                  R$ ${f.price.toLocaleString('pt-BR', {minimumFractionDigits: 2})}
+                </div>
+                ${badge}
+              </td>
+              <td class="py-3 px-4 text-center">
+                <div class="flex items-center justify-center gap-1.5 flex-wrap">
+                  <a href="${f.kiwi_link || (f.provider === 'Kiwi' ? f.deep_link : '#')}" target="_blank" class="px-2 py-1 rounded-lg ${f.provider === 'Kiwi' ? 'bg-emerald-600 hover:bg-emerald-500 text-white font-bold ring-1 ring-emerald-400' : 'bg-emerald-600/30 hover:bg-emerald-600 text-emerald-200'} transition text-xs flex items-center gap-1 font-medium" title="Abrir na Kiwi com ${f.adults || 1} adultos e bagagens">
+                    🥝 Kiwi
+                  </a>
+                  <a href="${f.google_link}" target="_blank" class="px-2 py-1 rounded-lg ${f.provider === 'Google Flights' ? 'bg-indigo-600 hover:bg-indigo-500 text-white font-bold ring-1 ring-indigo-400' : 'bg-indigo-600/30 hover:bg-indigo-600 text-indigo-200'} transition text-xs flex items-center gap-1 font-medium" title="Abrir no Google Flights com ${f.adults || 1} adultos e bagagens">
+                    <i data-lucide="external-link" class="w-3.5 h-3.5"></i> Google
+                  </a>
+                  <a href="${f.skyscanner_link}" target="_blank" class="px-2 py-1 rounded-lg bg-sky-600/30 hover:bg-sky-600 text-sky-200 transition text-xs flex items-center gap-1 font-medium" title="Abrir no Skyscanner com ${f.adults || 1} adultos">
+                    <i data-lucide="plane" class="w-3.5 h-3.5"></i> Skyscanner
+                  </a>
+                  <button onclick="shareWhatsApp('${f.origin}', '${f.destination}', '${f.price}', '${f.departure_date}', '${f.return_date || ''}', '${f.provider === 'Kiwi' ? (f.kiwi_link || f.deep_link) : f.google_link}')" class="p-1.5 rounded-lg bg-emerald-600/30 hover:bg-emerald-600 text-emerald-200 transition" title="Compartilhar no WhatsApp">
+                    <i data-lucide="share-2" class="w-3.5 h-3.5"></i>
+                  </button>
+                </div>
+              </td>
+            </tr>
+          `;
+        });
+
+        const tableHtml = `
+          <div class="glass rounded-2xl overflow-hidden">
+            <div class="p-4 border-b border-slate-800 flex items-center justify-between">
+              <h3 class="font-bold text-white flex items-center gap-2">
+                <i data-lucide="list-ordered" class="w-4 h-4 text-indigo-400"></i>
+                Ranking dos Menores Preços (${destCode})
+              </h3>
+              <span class="text-xs text-slate-400">Atualizado dinamicamente</span>
+            </div>
+            <div class="overflow-x-auto">
+              <table class="w-full text-left text-sm">
+                <thead class="bg-slate-900/80 text-xs uppercase text-slate-400 font-semibold">
+                  <tr>
+                    <th class="py-3 px-4">#</th>
+                    <th class="py-3 px-4">Ida</th>
+                    <th class="py-3 px-4">Volta</th>
+                    <th class="py-3 px-4">Cia & Canal</th>
+                    <th class="py-3 px-4">Passageiros & Malas</th>
+                    <th class="py-3 px-4">Conexões</th>
+                    <th class="py-3 px-4">Duração</th>
+                    <th class="py-3 px-4 text-right">Preço Total</th>
+                    <th class="py-3 px-4 text-center">Ações</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${tableRows || '<tr><td colspan="9" class="text-center py-8 text-slate-500">Nenhum voo encontrado para esta configuração. Clique em "Forçar Novo Scan" para atualizar.</td></tr>'}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        `;
+
+        document.getElementById('tab-content').innerHTML = bestMonthHtml + kpisHtml + chartContainer + tableHtml;
+        lucide.createIcons();
+
+        // Renderiza Gráfico se houver dados
+        if (trends && trends.length > 0) {
+          renderChart(trends);
+        }
+      } catch (err) {
+        console.error(err);
+      }
+    }
+
+    function renderChart(trends) {
+      const ctx = document.getElementById('priceTrendChart');
+      if (!ctx) return;
+
+      const labels = trends.map(t => t.departure_date.slice(5)); // MM-DD
+      const minPrices = trends.map(t => t.min_price);
+      const avgPrices = trends.map(t => t.avg_price);
+
+      new Chart(ctx, {
+        type: 'line',
+        data: {
+          labels: labels,
+          datasets: [
+            {
+              label: 'Menor Preço (R$)',
+              data: minPrices,
+              borderColor: '#10b981',
+              backgroundColor: 'rgba(16, 185, 129, 0.1)',
+              fill: true,
+              tension: 0.3,
+              pointBackgroundColor: '#10b981',
+              pointRadius: 4,
+            },
+            {
+              label: 'Média de Preço (R$)',
+              data: avgPrices,
+              borderColor: '#6366f1',
+              borderDash: [5, 5],
+              tension: 0.3,
+              pointRadius: 0,
+            }
+          ]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: {
+            legend: { labels: { color: '#94a3b8', font: { size: 12 } } }
+          },
+          scales: {
+            x: { grid: { color: 'rgba(255, 255, 255, 0.05)' }, ticks: { color: '#94a3b8' } },
+            y: { grid: { color: 'rgba(255, 255, 255, 0.05)' }, ticks: { color: '#94a3b8' } }
+          }
+        }
+      });
+    }
+
+    function shareWhatsApp(origin, dest, price, depDate, retDate, link) {
+      const voltaText = retDate ? `\n📅 *Volta:* ${retDate}` : '\n📅 *Tipo:* Só Ida';
+      const text = `🚨 *ALERTA DE PROMOÇÃO DE PASSAGEM!* 🚨\n\n✈️ *Rota:* ${origin} ➔ ${dest}\n💰 *Preço:* R$ ${parseFloat(price).toLocaleString('pt-BR', {minimumFractionDigits: 2})}\n📅 *Ida:* ${depDate}${voltaText}\n\n🔗 *Acessar no Google Flights:* ${link}`;
+      window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank');
+    }
+
+    // Notificações Toast no Dashboard
+    function showToast(message, type = 'info') {
+      let container = document.getElementById('toast-container');
+      if (!container) {
+        container = document.createElement('div');
+        container.id = 'toast-container';
+        container.className = 'fixed bottom-5 right-5 z-50 flex flex-col gap-2 pointer-events-none';
+        document.body.appendChild(container);
+      }
+      const colorMap = {
+        success: 'bg-emerald-600/95 text-white border-emerald-400',
+        warning: 'bg-amber-600/95 text-white border-amber-400',
+        error: 'bg-rose-600/95 text-white border-rose-400',
+        info: 'bg-indigo-600/95 text-white border-indigo-400',
+      };
+      const colors = colorMap[type] || colorMap.info;
+      const toast = document.createElement('div');
+      toast.className = `px-4 py-2.5 rounded-xl border text-xs font-semibold shadow-2xl backdrop-blur-md pointer-events-auto flex items-center gap-2 transform transition-all duration-300 translate-y-2 opacity-0 ${colors}`;
+      toast.innerHTML = `<span>${message}</span>`;
+      container.appendChild(toast);
+      setTimeout(() => { toast.classList.remove('translate-y-2', 'opacity-0'); }, 10);
+      setTimeout(() => {
+        toast.classList.add('opacity-0', 'translate-y-2');
+        setTimeout(() => toast.remove(), 300);
+      }, 4000);
+    }
+
+    function setScanButtonState(isRunning) {
+      const btn = document.getElementById('btn-force-scan');
+      const icon = document.getElementById('scan-icon');
+      if (btn) btn.disabled = isRunning;
+      if (icon) {
+        if (isRunning) icon.classList.add('animate-spin');
+        else icon.classList.remove('animate-spin');
+      }
+    }
+
+    function setRecommendationButtonsRunning(isRunning) {
+      const btn = document.getElementById('btn-recommendation-scan');
+      const icon = document.getElementById('rec-scan-icon');
+      if (btn) btn.disabled = isRunning;
+      if (icon) {
+        if (isRunning) icon.classList.add('animate-spin');
+        else icon.classList.remove('animate-spin');
+      }
+      document.querySelectorAll('.btn-rec-scan-trigger').forEach(b => {
+        b.disabled = isRunning;
+        const ic = b.querySelector('.rec-scan-icon');
+        if (ic) {
+          if (isRunning) ic.classList.add('animate-spin');
+          else ic.classList.remove('animate-spin');
+        }
+      });
+    }
+
+    // Gatilho de Novo Scan
+    async function triggerScan(force = false) {
+      setScanButtonState(true);
+      try {
+        const url = force ? '/api/scan?force=true' : '/api/scan';
+        const res = await fetch(url, { method: 'POST' });
+        const data = await res.json();
+        if (data.status === 'busy') {
+          setScanButtonState(false);
+          showToast(data.message || 'Outra análise em andamento.', 'warning');
+          return;
+        }
+        showToast(data.message || 'Varredura iniciada!', 'success');
+        pollScanStatus();
+      } catch (err) {
+        console.error("Erro ao iniciar scan:", err);
+        setScanButtonState(false);
+        showToast('Erro de conexão ao iniciar varredura.', 'error');
+      }
+    }
+
+    async function stopScan() {
+      const stopBtn = document.getElementById('btn-stop-scan');
+      if (stopBtn) {
+        stopBtn.disabled = true;
+        stopBtn.innerText = 'Parando...';
+      }
+      try {
+        const res = await fetch('/api/scan/stop', { method: 'POST' });
+        const data = await res.json();
+        showToast(data.message || 'Solicitação de parada enviada.', 'info');
+      } catch (err) {
+        console.error("Erro ao parar scan:", err);
+      }
+    }
+
+    function pollScanStatus() {
+      const progressContainer = document.getElementById('scan-progress-container');
+      if (progressContainer) progressContainer.classList.remove('hidden');
+      if (pollInterval) clearInterval(pollInterval);
+      pollInterval = setInterval(checkScanStatus, 1500);
+    }
+
+    async function checkScanStatus() {
+      try {
+        const res = await fetch('/api/scan/status');
+        const status = await res.json();
+
+        const pillText = document.getElementById('scan-status-text');
+        const progressBar = document.getElementById('scan-progress-bar');
+        const progressPct = document.getElementById('scan-progress-pct');
+        const progressLabel = document.getElementById('scan-progress-label');
+        const progressContainer = document.getElementById('scan-progress-container');
+        const stopBtn = document.getElementById('btn-stop-scan');
+
+        if (status.is_running) {
+          if (progressContainer) progressContainer.classList.remove('hidden');
+          if (stopBtn) { stopBtn.disabled = false; stopBtn.innerHTML = '<i data-lucide="square" class="w-3 h-3"></i> Parar'; }
+          if (pillText) pillText.innerText = `Varrendo ${status.current_destination || '...'}`;
+          const pct = Math.round(status.progress * 100);
+          if (progressBar) progressBar.style.width = `${pct}%`;
+          if (progressPct) progressPct.innerText = `${pct}%`;
+          if (progressLabel) progressLabel.innerText = `Destino: ${status.current_destination} (${status.completed}/${status.total} datas)`;
+          setScanButtonState(true);
+
+          // Garante polling contínuo ativo mesmo após recarregamento da página (F5)
+          if (!pollInterval) {
+            pollInterval = setInterval(checkScanStatus, 1500);
+          }
+        } else {
+          if (pillText) pillText.innerText = status.last_run ? `Último scan: ${status.last_run}` : 'Pronto';
+          setScanButtonState(false);
+          if (pollInterval) {
+            clearInterval(pollInterval);
+            pollInterval = null;
+            if (progressBar) progressBar.style.width = '100%';
+            if (progressPct) progressPct.innerText = '100%';
+            if (progressLabel) progressLabel.innerText = `Concluído (${status.last_run || ''})`;
+            setTimeout(() => {
+              if (progressContainer) progressContainer.classList.add('hidden');
+              loadConfig();
+              loadTabContent();
+            }, 1200);
+          }
+        }
+      } catch (err) {
+        console.error(err);
+      }
+    }
+
+    // Gatilho de Recomendação de Melhor Mês (18 meses)
+    async function triggerRecommendationScan(force = false) {
+      setRecommendationButtonsRunning(true);
+      try {
+        const url = force ? '/api/recommendation-scan?force=true' : '/api/recommendation-scan';
+        const res = await fetch(url, { method: 'POST' });
+        const data = await res.json();
+        if (data.status === 'busy') {
+          setRecommendationButtonsRunning(false);
+          showToast(data.message || 'Varredura principal ativa. Aguarde ou use Parar.', 'warning');
+          return;
+        }
+        if (data.status === 'running') {
+          showToast('Análise de 18 meses já está em andamento. Acompanhe abaixo.', 'info');
+        } else {
+          showToast('Análise de 18 meses iniciada!', 'success');
+        }
+        pollRecommendationStatus();
+      } catch (err) {
+        console.error("Erro ao iniciar recomendação:", err);
+        setRecommendationButtonsRunning(false);
+        showToast('Erro de conexão ao iniciar análise de recomendação.', 'error');
+      }
+    }
+
+    async function stopRecommendationScan() {
+      const stopBtn = document.getElementById('btn-stop-rec-scan');
+      if (stopBtn) {
+        stopBtn.disabled = true;
+        stopBtn.innerText = 'Parando...';
+      }
+      try {
+        const res = await fetch('/api/recommendation-scan/stop', { method: 'POST' });
+        const data = await res.json();
+        showToast(data.message || 'Solicitação de parada da recomendação enviada.', 'info');
+      } catch (err) {
+        console.error("Erro ao parar recomendação:", err);
+      }
+    }
+
+    function pollRecommendationStatus() {
+      const container = document.getElementById('rec-progress-container');
+      if (container) container.classList.remove('hidden');
+      if (recPollInterval) clearInterval(recPollInterval);
+      recPollInterval = setInterval(checkRecommendationStatus, 1500);
+    }
+
+    async function checkRecommendationStatus() {
+      try {
+        const res = await fetch('/api/recommendation-scan/status');
+        const status = await res.json();
+
+        const progressBar = document.getElementById('rec-progress-bar');
+        const progressPct = document.getElementById('rec-progress-pct');
+        const progressLabel = document.getElementById('rec-progress-label');
+        const container = document.getElementById('rec-progress-container');
+        const stopBtn = document.getElementById('btn-stop-rec-scan');
+
+        if (status.is_running) {
+          if (container) container.classList.remove('hidden');
+          if (stopBtn) { stopBtn.disabled = false; stopBtn.innerHTML = '<i data-lucide="square" class="w-3 h-3"></i> Parar'; }
+          const pct = Math.round(status.progress * 100);
+          if (progressBar) progressBar.style.width = `${pct}%`;
+          if (progressPct) progressPct.innerText = `${pct}%`;
+          if (progressLabel) progressLabel.innerText = `🗓️ Analisando ${status.current_destination || '...'} (${status.completed}/${status.total} amostras)`;
+          setRecommendationButtonsRunning(true);
+
+          // Garante polling contínuo ativo mesmo após recarregamento da página (F5)
+          if (!recPollInterval) {
+            recPollInterval = setInterval(checkRecommendationStatus, 1500);
+          }
+        } else {
+          setRecommendationButtonsRunning(false);
+          if (recPollInterval) {
+            clearInterval(recPollInterval);
+            recPollInterval = null;
+            if (progressBar) progressBar.style.width = '100%';
+            if (progressPct) progressPct.innerText = '100%';
+            if (progressLabel) progressLabel.innerText = `✅ Análise de 18 meses finalizada! (${status.last_run || ''})`;
+            setTimeout(() => {
+              if (container) container.classList.add('hidden');
+              loadConfig();
+              loadTabContent();
+            }, 2000);
+          }
+        }
+      } catch (err) {
+        console.error(err);
+      }
+    }
+
+    // Modal de Parâmetros original
+    function openConfigModal() {
+      if (!currentConfig) return;
+      const s = currentConfig.search;
+      document.getElementById('cfg-origin').value = s.origin;
+      document.getElementById('cfg-trip-type').value = s.default_trip_type || 'round-trip';
+      document.getElementById('cfg-dep-start').value = s.departure_start_date;
+      document.getElementById('cfg-dep-end').value = s.departure_end_date;
+      document.getElementById('cfg-min-stay').value = s.default_min_stay_days || 7;
+      document.getElementById('cfg-max-stay').value = s.default_max_stay_days || 12;
+      document.getElementById('cfg-adults').value = s.adults || 1;
+      document.getElementById('cfg-children').value = s.children || 0;
+      document.getElementById('cfg-carry-on').value = s.carry_on_bags || 1;
+      document.getElementById('cfg-checked-bags').value = s.checked_bags || 0;
+      document.getElementById('cfg-seat').value = s.seat_type || 'economy';
+      document.getElementById('cfg-max-stops').value = s.max_stops !== null ? s.max_stops : '';
+
+      const n = currentConfig.notifications || {};
+      document.getElementById('cfg-tg-enabled').checked = n.telegram?.enabled || false;
+      document.getElementById('cfg-tg-token').value = n.telegram?.bot_token || '';
+      document.getElementById('cfg-tg-chat').value = n.telegram?.chat_id || '';
+
+      document.getElementById('cfg-wa-enabled').checked = n.whatsapp?.enabled || false;
+      document.getElementById('cfg-wa-url').value = n.whatsapp?.webhook_url || '';
+      document.getElementById('cfg-wa-phone').value = n.whatsapp?.phone_number || '';
+
+      renderDestinationEditor();
+      document.getElementById('config-modal').classList.remove('hidden');
+    }
+
+    function closeConfigModal() {
+      document.getElementById('config-modal').classList.add('hidden');
+    }
+
+    function renderDestinationEditor() {
+      const container = document.getElementById('destinations-list');
+      container.innerHTML = '';
+      if (!currentConfig?.search?.destinations) return;
+
+      currentConfig.search.destinations.forEach((d, idx) => {
+        const row = document.createElement('div');
+        row.className = 'flex items-center gap-2 bg-slate-800/80 p-2 rounded-lg text-xs';
+        row.innerHTML = `
+          <span class="font-bold text-white px-2 py-0.5 rounded bg-indigo-500/20">${d.code}</span>
+          <span class="flex-1 text-slate-300 truncate">${d.name}</span>
+          <span class="text-slate-400">Teto: R$ ${d.alert_price_threshold || '--'}</span>
+          <button type="button" onclick="removeDestination(${idx})" class="text-rose-400 hover:text-rose-300 p-1">
+            <i data-lucide="trash-2" class="w-4 h-4"></i>
+          </button>
+        `;
+        container.appendChild(row);
+      });
+      lucide.createIcons();
+    }
+
+    function addDestinationRow() {
+      const code = document.getElementById('new-dest-code').value.trim().toUpperCase();
+      const name = document.getElementById('new-dest-name').value.trim();
+      const alert = parseFloat(document.getElementById('new-dest-alert').value) || 3000;
+
+      if (!code || code.length !== 3) {
+        alert("Código IATA deve ter 3 letras!");
+        return;
+      }
+
+      currentConfig.search.destinations.push({
+        code: code,
+        name: name || code,
+        alert_price_threshold: alert,
+        trip_type: currentConfig.search.default_trip_type || 'round-trip',
+        min_stay_days: currentConfig.search.default_min_stay_days || 7,
+        max_stay_days: currentConfig.search.default_max_stay_days || 12
+      });
+
+      document.getElementById('new-dest-code').value = '';
+      document.getElementById('new-dest-name').value = '';
+      document.getElementById('new-dest-alert').value = '';
+      renderDestinationEditor();
+    }
+
+    function removeDestination(index) {
+      currentConfig.search.destinations.splice(index, 1);
+      renderDestinationEditor();
+    }
+
+    async function saveConfig(event) {
+      event.preventDefault();
+      const s = currentConfig.search;
+      s.origin = document.getElementById('cfg-origin').value.trim().toUpperCase() || 'GRU';
+      s.origins = ["GRU", "VCP"];
+      s.default_trip_type = document.getElementById('cfg-trip-type').value;
+      s.departure_start_date = document.getElementById('cfg-dep-start').value;
+      s.departure_end_date = document.getElementById('cfg-dep-end').value;
+      s.default_min_stay_days = parseInt(document.getElementById('cfg-min-stay').value);
+      s.default_max_stay_days = parseInt(document.getElementById('cfg-max-stay').value);
+      s.adults = parseInt(document.getElementById('cfg-adults').value);
+      s.children = parseInt(document.getElementById('cfg-children').value);
+      s.carry_on_bags = parseInt(document.getElementById('cfg-carry-on').value);
+      s.checked_bags = parseInt(document.getElementById('cfg-checked-bags').value);
+      s.seat_type = document.getElementById('cfg-seat').value;
+
+      const maxStopsVal = document.getElementById('cfg-max-stops').value;
+      s.max_stops = maxStopsVal === '' ? null : parseInt(maxStopsVal);
+
+      currentConfig.notifications = currentConfig.notifications || {};
+      currentConfig.notifications.telegram = {
+        enabled: document.getElementById('cfg-tg-enabled').checked,
+        bot_token: document.getElementById('cfg-tg-token').value.trim(),
+        chat_id: document.getElementById('cfg-tg-chat').value.trim()
+      };
+      currentConfig.notifications.whatsapp = {
+        enabled: document.getElementById('cfg-wa-enabled').checked,
+        webhook_url: document.getElementById('cfg-wa-url').value.trim(),
+        phone_number: document.getElementById('cfg-wa-phone').value.trim()
+      };
+
+      try {
+        await fetch('/api/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(currentConfig)
+        });
+        closeConfigModal();
+        renderTopBadges();
+        renderTabs();
+        await preloadTabsOverview();
+        await loadTabContent();
+        triggerScan();
+      } catch (err) {
+        console.error("Erro ao salvar config:", err);
+      }
+    }
+  </script>
+</body>
+</html>

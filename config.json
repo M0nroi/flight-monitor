@@ -1,0 +1,190 @@
+{
+  "search": {
+    "origin": "GRU",
+    "origins": [
+      "GRU"
+    ],
+    "available_origins": [
+      {
+        "code": "GRU",
+        "name": "São Paulo (Guarulhos)"
+      },
+      {
+        "code": "VCP",
+        "name": "Campinas (Viracopos)"
+      }
+    ],
+    "destinations": [
+      {
+        "code": "LIS",
+        "name": "Lisboa, Portugal",
+        "alert_price_threshold": 5000,
+        "trip_type": "round-trip",
+        "min_stay_days": 7,
+        "max_stay_days": 12
+      },
+      {
+        "code": "OPO",
+        "name": "Porto, Portugal",
+        "alert_price_threshold": 5000,
+        "trip_type": "round-trip",
+        "min_stay_days": 7,
+        "max_stay_days": 12
+      },
+      {
+        "code": "FAO",
+        "name": "Faro (Algarve), Portugal",
+        "alert_price_threshold": 5200,
+        "trip_type": "round-trip",
+        "min_stay_days": 7,
+        "max_stay_days": 12
+      },
+      {
+        "code": "MAD",
+        "name": "Madri, Espanha",
+        "alert_price_threshold": 4800,
+        "trip_type": "round-trip",
+        "min_stay_days": 7,
+        "max_stay_days": 12
+      },
+      {
+        "code": "BCN",
+        "name": "Barcelona, Espanha",
+        "alert_price_threshold": 4900,
+        "trip_type": "round-trip",
+        "min_stay_days": 7,
+        "max_stay_days": 12
+      },
+      {
+        "code": "SVQ",
+        "name": "Sevilha, Espanha",
+        "alert_price_threshold": 5000,
+        "trip_type": "round-trip",
+        "min_stay_days": 7,
+        "max_stay_days": 12
+      },
+      {
+        "code": "FCO",
+        "name": "Roma, Itália",
+        "alt_airports": [
+          "CIA"
+        ],
+        "alert_price_threshold": 5200,
+        "trip_type": "round-trip",
+        "min_stay_days": 7,
+        "max_stay_days": 14
+      },
+      {
+        "code": "MXP",
+        "name": "Milão, Itália",
+        "alt_airports": [
+          "LIN"
+        ],
+        "alert_price_threshold": 5000,
+        "trip_type": "round-trip",
+        "min_stay_days": 7,
+        "max_stay_days": 14
+      },
+      {
+        "code": "CDG",
+        "name": "Paris, França",
+        "alt_airports": [
+          "ORY"
+        ],
+        "alert_price_threshold": 5200,
+        "trip_type": "round-trip",
+        "min_stay_days": 7,
+        "max_stay_days": 14
+      },
+      {
+        "code": "MIA",
+        "name": "Miami, Estados Unidos",
+        "alert_price_threshold": 3200,
+        "trip_type": "round-trip",
+        "min_stay_days": 6,
+        "max_stay_days": 10
+      },
+      {
+        "code": "JFK",
+        "name": "Nova York, Estados Unidos",
+        "alt_airports": [
+          "EWR"
+        ],
+        "alert_price_threshold": 4200,
+        "trip_type": "round-trip",
+        "min_stay_days": 7,
+        "max_stay_days": 12
+      },
+      {
+        "code": "SCL",
+        "name": "Santiago, Chile",
+        "alert_price_threshold": 1700.0,
+        "trip_type": "round-trip",
+        "min_stay_days": 7,
+        "max_stay_days": 12
+      }
+    ],
+    "default_trip_type": "round-trip",
+    "departure_start_date": "2026-12-05",
+    "departure_end_date": "2026-12-12",
+    "default_min_stay_days": 7,
+    "default_max_stay_days": 12,
+    "adults": 2,
+    "children": 0,
+    "infants_on_lap": 0,
+    "carry_on_bags": 2,
+    "checked_bags": 2,
+    "seat_type": "economy",
+    "max_stops": null,
+    "currency": "BRL",
+    "min_discount_percent_deal": 15,
+    "smart_routing": {
+      "enabled": true,
+      "max_jumps": 1,
+      "include_in_18m_scan": true,
+      "min_savings_amount": 150,
+      "min_savings_pct": 5.0,
+      "transfer_buffer_days": 1,
+      "max_hubs_per_hop": 4,
+      "max_months_live": 6,
+      "preferred_hubs": [],
+      "include_ground_tips": true,
+      "include_positioning": true
+    }
+  },
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8000
+  },
+  "monitoring": {
+    "enabled": false,
+    "interval_minutes": 60,
+    "sound_alert": true
+  },
+  "notifications": {
+    "telegram": {
+      "enabled": false,
+      "bot_token": "",
+      "chat_id": ""
+    },
+    "whatsapp": {
+      "enabled": false,
+      "webhook_url": "",
+      "phone_number": ""
+    },
+    "discord": {
+      "enabled": false,
+      "webhook_url": ""
+    }
+  },
+  "providers": {
+    "google_flights": true,
+    "kiwi_api_key": ""
+  },
+  "output": {
+    "export_csv": true,
+    "export_json": true,
+    "csv_path": "precos_encontrados.csv",
+    "json_path": "precos_encontrados.json"
+  }
+}

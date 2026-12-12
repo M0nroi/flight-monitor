@@ -1,0 +1,13 @@
+# Não enviar banco local gigante nem dependências para a imagem Docker
+data/
+*.db
+*.db-wal
+*.db-shm
+frontend/node_modules/
+static/
+__pycache__/
+*.pyc
+.git/
+precos_encontrados.csv
+precos_encontrados.json
+.env

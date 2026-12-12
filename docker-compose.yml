@@ -1,0 +1,15 @@
+services:
+  flight-monitor:
+    build: .
+    container_name: flydeal-flight-monitor
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      - HOST=0.0.0.0
+      - PORT=8000
+      - FLIGHT_MONITOR_DATA_DIR=/app/data
+    volumes:
+      # Persistência real do SQLite e das configurações (Oracle Cloud Free / VPS / PC)
+      - ./data:/app/data
+      - ./config.json:/app/config.json

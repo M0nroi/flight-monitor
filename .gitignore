@@ -1,0 +1,22 @@
+# Dados locais e banco SQLite (evita subir arquivos grandes ao GitHub)
+data/*.db
+data/*.db-wal
+data/*.db-shm
+precos_encontrados.csv
+precos_encontrados.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Segredos / Sistema
+.env
+.env.local
+.DS_Store
+Thumbs.db
