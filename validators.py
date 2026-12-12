@@ -186,13 +186,19 @@ def _validate_url_integrity(url: str, platform: str, adults: int) -> str | None:
     if "//" in parsed.path or "-/" in parsed.path or "/-" in parsed.path:
         return f"{platform}: segmento IATA vazio no path ({parsed.path})"
 
-    if platform == "skyscanner":
+    if platform == "google":
+        if "tfs=" not in url:
+            return "google: parâmetro protobuf tfs ausente"
+        tfs_part = url.split("tfs=", 1)[1].split("&", 1)[0]
+        if any(ch in tfs_part for ch in ("+", "/", " ", "=")):
+            return "google: tfs contém caracteres não URL-safe"
+    elif platform == "skyscanner":
         if f"adultsv2={adults}" not in url:
             return f"skyscanner: contagem adultsv2={adults} ausente"
     elif platform == "kiwi":
-        has_pax = bool(re.search(rf"passengers={adults}(?:[-&]|$)", url))
+        has_pax = bool(re.search(rf"(?:adults|passengers)={adults}(?:[-&]|$)", url))
         if not has_pax:
-            return f"kiwi: contagem passengers={adults} ausente"
+            return f"kiwi: contagem adults={adults} ausente"
     elif platform == "kayak":
         if adults > 1 and f"/{adults}adults" not in url:
             return f"kayak: contagem /{adults}adults ausente"
@@ -237,14 +243,24 @@ def validate_and_enrich_flight(
     if ret_date is not None and (not _is_valid_iso_date(ret_date) or ret_date < dep_date):
         issues.append(f"Data de retorno inválida: '{ret_date}'")
 
-    # Sincronia estrita com os filtros do usuário quando os registros ou objetos mensais precisarem
-    adults = int(f.get("adults") or search_cfg.get("adults", 1))
-    children = int(f.get("children") if f.get("children") is not None else search_cfg.get("children", 0))
-    infants_on_lap = int(f.get("infants_on_lap") if f.get("infants_on_lap") is not None else search_cfg.get("infants_on_lap", 0))
-    carry_on_bags = int(f.get("carry_on_bags") if f.get("carry_on_bags") is not None else search_cfg.get("carry_on_bags", 0))
-    checked_bags = int(f.get("checked_bags") if f.get("checked_bags") is not None else search_cfg.get("checked_bags", 0))
-    seat_type = (f.get("seat_type") or search_cfg.get("seat_type", "economy")).strip().lower()
-    currency = (f.get("currency") or search_cfg.get("currency", "BRL")).strip().upper()
+    # Sincronia estrita com os filtros do usuário para dados e links
+    cfg_adults = search_cfg.get("adults")
+    cfg_children = search_cfg.get("children")
+    cfg_infants = search_cfg.get("infants_on_lap")
+    cfg_carry = search_cfg.get("carry_on_bags")
+    cfg_checked = search_cfg.get("checked_bags")
+    cfg_seat = search_cfg.get("seat_type")
+    cfg_currency = search_cfg.get("currency")
+    cfg_max_stops = search_cfg.get("max_stops")
+
+    adults = int(f.get("adults") or cfg_adults or 1)
+    children = int(f.get("children") if f.get("children") is not None else (cfg_children if cfg_children is not None else 0))
+    infants_on_lap = int(f.get("infants_on_lap") if f.get("infants_on_lap") is not None else (cfg_infants if cfg_infants is not None else 0))
+    carry_on_bags = int(cfg_carry if cfg_carry is not None else (f.get("carry_on_bags") if f.get("carry_on_bags") is not None else 0))
+    checked_bags = int(cfg_checked if cfg_checked is not None else (f.get("checked_bags") if f.get("checked_bags") is not None else 0))
+    seat_type = str(cfg_seat or f.get("seat_type") or "economy").strip().lower()
+    currency = str(cfg_currency or f.get("currency") or "BRL").strip().upper()
+    max_stops = cfg_max_stops if cfg_max_stops is not None else f.get("max_stops")
 
     f["origin"] = raw_orig
     if "destination" in f or raw_dest:
@@ -256,6 +272,14 @@ def validate_and_enrich_flight(
     f["checked_bags"] = max(0, checked_bags)
     f["seat_type"] = seat_type
     f["currency"] = currency
+
+    # Parâmetros ativos para os links diretos (sempre refletem 100% da configuração atual de busca!)
+    link_adults = max(1, int(cfg_adults or f["adults"]))
+    link_children = max(0, int(cfg_children if cfg_children is not None else f["children"]))
+    link_infants = max(0, int(cfg_infants if cfg_infants is not None else f["infants_on_lap"]))
+    link_carry = max(0, int(f["carry_on_bags"]))
+    link_checked = max(0, int(f["checked_bags"]))
+    link_max_stops = int(max_stops) if max_stops is not None and str(max_stops).strip() != "" else None
 
     # Arredondamento limpo de valores monetários (evita R$ 10770.726603)
     for price_field in ("price", "min_price", "avg_price", "max_price", "median_price", "p10_price"):
@@ -276,53 +300,72 @@ def validate_and_enrich_flight(
             dest=raw_dest,
             dep_date=dep_date,
             ret_date=ret_date,
-            adults=f["adults"],
-            children=f["children"],
-            infants_on_lap=f["infants_on_lap"],
-            carry_on_bags=f["carry_on_bags"],
-            checked_bags=f["checked_bags"],
+            adults=link_adults,
+            children=link_children,
+            infants_on_lap=link_infants,
+            carry_on_bags=link_carry,
+            checked_bags=link_checked,
             seat_type=seat_type,
             currency=currency,
+            max_stops=link_max_stops,
         )
         f["skyscanner_link"] = FlightUrlBuilder.skyscanner(
             origin=raw_orig,
             dest=raw_dest,
             dep_date=dep_date,
             ret_date=ret_date,
-            adults=f["adults"],
-            children=f["children"],
-            infants_on_lap=f["infants_on_lap"],
+            adults=link_adults,
+            children=link_children,
+            infants_on_lap=link_infants,
             seat_type=seat_type,
+            currency=currency,
+            max_stops=link_max_stops,
         )
 
         existing_deep = f.get("deep_link")
-        if f.get("provider") == "Kiwi" and isinstance(existing_deep, str) and existing_deep.startswith("https://www.kiwi.com/"):
-            # Só preserva deep_link da Kiwi se tiver passageiros batendo com a busca atual
-            if re.search(rf"passengers={f['adults']}(?:[-&]|$)", existing_deep):
-                f["kiwi_link"] = existing_deep
-            else:
-                f["kiwi_link"] = FlightUrlBuilder.kiwi(
-                    origin=raw_orig, dest=raw_dest, dep_date=dep_date, ret_date=ret_date,
-                    adults=f["adults"], children=f["children"], infants_on_lap=f["infants_on_lap"],
-                    carry_on_bags=f["carry_on_bags"], checked_bags=f["checked_bags"],
-                    seat_type=seat_type, currency=currency,
-                )
+        want_bags_token = f"bags={link_carry}.{link_checked}-" if (link_carry > 0 or link_checked > 0) else ""
+        can_keep_kiwi_deep = (
+            f.get("provider") == "Kiwi"
+            and isinstance(existing_deep, str)
+            and existing_deep.startswith("https://www.kiwi.com/")
+            and bool(re.search(rf"(?:adults|passengers)={link_adults}(?:[-&]|$)", existing_deep))
+            and (not want_bags_token or want_bags_token in existing_deep)
+        )
+        if can_keep_kiwi_deep:
+            f["kiwi_link"] = existing_deep
         else:
             f["kiwi_link"] = FlightUrlBuilder.kiwi(
-                origin=raw_orig, dest=raw_dest, dep_date=dep_date, ret_date=ret_date,
-                adults=f["adults"], children=f["children"], infants_on_lap=f["infants_on_lap"],
-                carry_on_bags=f["carry_on_bags"], checked_bags=f["checked_bags"],
-                seat_type=seat_type, currency=currency,
+                origin=raw_orig,
+                dest=raw_dest,
+                dep_date=dep_date,
+                ret_date=ret_date,
+                adults=link_adults,
+                children=link_children,
+                infants_on_lap=link_infants,
+                carry_on_bags=link_carry,
+                checked_bags=link_checked,
+                seat_type=seat_type,
+                currency=currency,
+                max_stops=link_max_stops,
             )
 
         f["kayak_link"] = FlightUrlBuilder.kayak(
-            origin=raw_orig, dest=raw_dest, dep_date=dep_date, ret_date=ret_date,
-            adults=f["adults"], children=f["children"], seat_type=seat_type,
+            origin=raw_orig,
+            dest=raw_dest,
+            dep_date=dep_date,
+            ret_date=ret_date,
+            adults=link_adults,
+            children=link_children,
+            infants_on_lap=link_infants,
+            carry_on_bags=link_carry,
+            checked_bags=link_checked,
+            seat_type=seat_type,
+            max_stops=link_max_stops,
         )
         f["provider_link"] = f["kiwi_link"] if f.get("provider") == "Kiwi" else f["google_link"]
 
         for plat, key in (("google", "google_link"), ("skyscanner", "skyscanner_link"), ("kiwi", "kiwi_link"), ("kayak", "kayak_link")):
-            err = _validate_url_integrity(f.get(key, ""), plat, f["adults"])
+            err = _validate_url_integrity(f.get(key, ""), plat, link_adults)
             if err:
                 issues.append(err)
 

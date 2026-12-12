@@ -531,6 +531,8 @@ export interface MatrixCell {
   smart_score?: number;
   google_link?: string;
   kiwi_link?: string;
+  skyscanner_link?: string;
+  kayak_link?: string;
   provider_link?: string;
 }
 

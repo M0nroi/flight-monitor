@@ -432,6 +432,8 @@ export function AdvancedSearchView({
       provider: selectedMatrixCell.provider,
       google_link: selectedMatrixCell.google_link,
       kiwi_link: selectedMatrixCell.kiwi_link,
+      skyscanner_link: selectedMatrixCell.skyscanner_link,
+      kayak_link: selectedMatrixCell.kayak_link,
       provider_link: selectedMatrixCell.provider_link,
       smart_score: selectedMatrixCell.smart_score,
     };

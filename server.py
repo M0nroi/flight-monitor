@@ -25,6 +25,7 @@ from advanced_search import AdvancedSearchEngine, AdvancedSearchRequest
 from history import HistoryEngine
 from notifiers import TelegramNotifier, WhatsAppNotifier
 from providers import GoogleFlightsProvider, KiwiProvider
+from providers.url_builder import FlightUrlBuilder
 from scanner import FlightScanner
 from smart_routing import (
     SmartRoutingEngine,
@@ -373,12 +374,78 @@ def _on_startup():
     threading.Thread(target=_autopilot_loop, daemon=True).start()
 
 
+def _refresh_strategy_links(strat: dict[str, Any], search_cfg: dict[str, Any]) -> dict[str, Any]:
+    """
+    Reconstrói em tempo real todos os links de compra (pernas, voo direto de referência e Multi-City)
+    usando as configs atuais do usuário (malas, adultos, crianças, cabine, escalas e moeda),
+    garantindo que estratégias antigas salvas no banco nunca sirvam links desatualizados.
+    """
+    if not isinstance(strat, dict):
+        return strat
+    legs = strat.get("legs") or []
+    for lg in legs:
+        if isinstance(lg, dict):
+            validate_and_enrich_flight(lg, search_cfg)
+    if len(legs) >= 1:
+        strat["leg1"] = legs[0]
+    if len(legs) >= 2:
+        strat["leg2"] = legs[1]
+
+    bf = strat.get("baseline_flight")
+    if isinstance(bf, dict):
+        validate_and_enrich_flight(bf, search_cfg, fallback_dest=str(strat.get("destination") or ""))
+
+    if legs:
+        mc_legs: list[tuple[str, str, str]] = [
+            (str(lg.get("origin") or ""), str(lg.get("destination") or ""), str(lg.get("departure_date") or ""))
+            for lg in legs
+            if isinstance(lg, dict) and lg.get("origin") and lg.get("destination") and lg.get("departure_date")
+        ]
+        if (strat.get("trip_type") or "round-trip") == "round-trip":
+            for lg in reversed(legs):
+                if isinstance(lg, dict) and lg.get("return_date"):
+                    mc_legs.append((str(lg.get("destination") or ""), str(lg.get("origin") or ""), str(lg.get("return_date") or "")))
+
+        if mc_legs:
+            adults = max(1, int(search_cfg.get("adults") or strat.get("adults") or 1))
+            children = max(0, int(search_cfg.get("children") if search_cfg.get("children") is not None else (strat.get("children") or 0)))
+            infants = max(0, int(search_cfg.get("infants_on_lap") or 0))
+            carry = max(0, int(search_cfg.get("carry_on_bags") or 0))
+            checked = max(0, int(search_cfg.get("checked_bags") or 0))
+            seat = str(search_cfg.get("seat_type") or "economy")
+            curr = str(search_cfg.get("currency") or strat.get("currency") or "BRL")
+            max_stops = search_cfg.get("max_stops")
+
+            strat["google_multicity_link"] = FlightUrlBuilder.google_multicity(
+                mc_legs[:6],
+                adults=adults,
+                children=children,
+                infants_on_lap=infants,
+                carry_on_bags=carry,
+                checked_bags=checked,
+                seat_type=seat,
+                currency=curr,
+                max_stops=max_stops,
+            )
+            strat["kayak_multicity_link"] = FlightUrlBuilder.kayak_multicity(
+                mc_legs[:6],
+                adults=adults,
+                children=children,
+                infants_on_lap=infants,
+                carry_on_bags=carry,
+                checked_bags=checked,
+                seat_type=seat,
+                max_stops=max_stops,
+            )
+    return strat
+
+
 @app.get("/healthz")
 def healthcheck():
     """Healthcheck leve para deploy cloud (Render / HF Spaces) e Keep-Alive."""
     return {
         "status": "ok",
-        "version": "2.3-pro-18m-routes",
+        "version": "2.4-direct-links-pro",
         "service": "flydeal-intelligence",
         "storage": "turso-cloud" if getattr(history_engine, "use_turso", False) else "sqlite-local",
         "low_memory_mode": IS_LOW_MEMORY_CLOUD,
@@ -1097,6 +1164,8 @@ def get_destination_flights(dest_code: str, origin: str | None = None):
         children=children,
         limit=24,
     )
+    for st_item in dest_strategies:
+        _refresh_strategy_links(st_item, search_cfg)
     full_18m_grid = _build_18m_comparison_grid(monthly.get("months", []), dest_strategies, months_ahead=18)
 
     return {
@@ -2185,6 +2254,13 @@ def get_smart_strategies(
                 allowed_origins=configured_origins,
             )
             direct_monthly_pool.extend(dm.get("months", []))
+
+    for st_item in strategies:
+        _refresh_strategy_links(st_item, search_cfg)
+
+    for m_item in direct_monthly_pool:
+        if isinstance(m_item, dict):
+            validate_and_enrich_flight(m_item, search_cfg)
 
     full_18m_grid = _build_18m_comparison_grid(direct_monthly_pool, strategies, months_ahead=horizon)
 

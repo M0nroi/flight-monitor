@@ -925,15 +925,19 @@ class SmartRoutingEngine:
         carry = max(0, int(search_cfg.get("carry_on_bags", 0) or 0))
         checked = max(0, int(search_cfg.get("checked_bags", 0) or 0))
         seat = search_cfg.get("seat_type", "economy")
+        max_stops = search_cfg.get("max_stops")
 
         google_mc = FlightUrlBuilder.google_multicity(
             multicity_legs[:6],
             adults=adults, children=children, infants_on_lap=infants,
-            carry_on_bags=carry, checked_bags=checked, seat_type=seat, currency=currency,
+            carry_on_bags=carry, checked_bags=checked, seat_type=seat,
+            currency=currency, max_stops=max_stops,
         )
         kayak_mc = FlightUrlBuilder.kayak_multicity(
             multicity_legs[:6],
-            adults=adults, children=children, seat_type=seat,
+            adults=adults, children=children, infants_on_lap=infants,
+            carry_on_bags=carry, checked_bags=checked, seat_type=seat,
+            max_stops=max_stops,
         )
 
         buf_days = int(sr_cfg.get("transfer_buffer_days", 1))

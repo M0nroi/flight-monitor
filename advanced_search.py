@@ -478,6 +478,8 @@ class AdvancedSearchEngine:
                     "smart_score": f.get("smart_score"),
                     "google_link": f.get("google_link"),
                     "kiwi_link": f.get("kiwi_link"),
+                    "skyscanner_link": f.get("skyscanner_link"),
+                    "kayak_link": f.get("kayak_link"),
                     "provider_link": f.get("provider_link"),
                 }
         out = list(cells.values())
@@ -812,12 +814,17 @@ class AdvancedSearchEngine:
                 checked_bags=eff_cfg["checked_bags"],
                 seat_type=eff_cfg["seat_type"],
                 currency=eff_cfg["currency"],
+                max_stops=eff_cfg.get("max_stops"),
             )
             k_multi = FlightUrlBuilder.kayak_multicity(
                 legs_tuple,
                 adults=eff_cfg["adults"],
                 children=eff_cfg["children"],
+                infants_on_lap=eff_cfg["infants_on_lap"],
+                carry_on_bags=eff_cfg["carry_on_bags"],
+                checked_bags=eff_cfg["checked_bags"],
                 seat_type=eff_cfg["seat_type"],
+                max_stops=eff_cfg.get("max_stops"),
             )
 
             g_ok = g_multi.startswith("https://") and "//2" not in g_multi

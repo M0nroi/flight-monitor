@@ -310,12 +310,17 @@ class GoogleFlightsProvider(BaseFlightProvider):
                 )
             )
 
-        # Para consulta de assentos no Google Flights: soma adultos e crianças
-        # garantindo que o backend não descarte a consulta por causa da limitação de enum CHILD
-        total_seats = max(1, adults + children)
+        # Passageiros reais (adultos, crianças e bebês de colo) e limite seguro de carry-on
+        eff_adults = max(1, int(adults or 1))
+        eff_children = max(0, int(children or 0))
+        eff_infants = max(0, min(eff_adults, int(infants_on_lap or 0)))
+        eff_carry = max(0, min(eff_adults + eff_children, int(carry_on_bags or 0)))
+        eff_checked = max(0, int(checked_bags or 0))
+
         passengers = Passengers(
-            adults=total_seats,
-            infants_on_lap=infants_on_lap,
+            adults=eff_adults,
+            children=eff_children,
+            infants_on_lap=eff_infants,
         )
 
         deep_link = FlightUrlBuilder.google_flights(
@@ -323,13 +328,14 @@ class GoogleFlightsProvider(BaseFlightProvider):
             dest=destination,
             dep_date=departure_date,
             ret_date=return_date,
-            adults=adults,
-            children=children,
-            infants_on_lap=infants_on_lap,
-            carry_on_bags=carry_on_bags,
-            checked_bags=checked_bags,
+            adults=eff_adults,
+            children=eff_children,
+            infants_on_lap=eff_infants,
+            carry_on_bags=eff_carry,
+            checked_bags=eff_checked,
             seat_type=seat_type,
             currency=currency,
+            max_stops=max_stops,
         )
         offers: list[FlightOffer] = []
 
@@ -342,20 +348,9 @@ class GoogleFlightsProvider(BaseFlightProvider):
                     passengers=passengers,
                     currency=currency,
                     max_stops=max_stops,
-                    carry_on_bags=carry_on_bags,
-                    checked_bags=checked_bags,
+                    carry_on_bags=eff_carry,
+                    checked_bags=eff_checked,
                 )
-                try:
-                    tfs_url = query.url()
-                    if "hl=" in tfs_url:
-                        tfs_url = tfs_url.replace("hl=", "hl=pt-BR")
-                    else:
-                        tfs_url += "&hl=pt-BR"
-                    if "curr=" in tfs_url and f"curr={currency}" not in tfs_url:
-                        tfs_url = tfs_url.replace("curr=", f"curr={currency}")
-                    deep_link = tfs_url
-                except Exception:
-                    pass
 
                 html = fetch_flights_html(query, proxy=self.proxy)
                 offers = _extract_offers_from_html(

@@ -16,7 +16,8 @@ interface FlightProviderLinksProps {
     | "skyscanner_link"
     | "kayak_link"
     | "provider_link"
-  >;
+  > &
+    Partial<Pick<FlightRecord, "adults" | "children" | "carry_on_bags" | "checked_bags" | "seat_type">>;
   compact?: boolean;
   showWhatsApp?: boolean;
 }
@@ -26,6 +27,17 @@ export function FlightProviderLinks({ flight, compact = false, showWhatsApp = tr
   const btnCls = compact
     ? "inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold transition-all"
     : "inline-flex items-center justify-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-all";
+
+  const adt = flight.adults ?? 1;
+  const chd = flight.children ?? 0;
+  const carry = flight.carry_on_bags ?? 0;
+  const checked = flight.checked_bags ?? 0;
+  const paxSummary = `${adt} adt${chd > 0 ? ` + ${chd} chd` : ""}`;
+  const bagSummary =
+    carry > 0 || checked > 0
+      ? ` · ${carry > 0 ? `${carry} mão` : ""}${carry > 0 && checked > 0 ? " + " : ""}${checked > 0 ? `${checked} desp.` : ""}`
+      : "";
+  const fullSummary = `${paxSummary}${bagSummary}`;
 
   return (
     <div className="flex flex-wrap items-center gap-1.5">
@@ -39,7 +51,7 @@ export function FlightProviderLinks({ flight, compact = false, showWhatsApp = tr
             ? "bg-primary text-primary-foreground shadow-sm ring-1 ring-indigo-400/60 hover:bg-primary/90"
             : "border border-indigo-500/30 bg-indigo-500/15 text-indigo-300 hover:bg-indigo-500/30"
         )}
-        title="Abrir no Google Flights"
+        title={`Abrir resultados no Google Flights (${fullSummary})`}
       >
         <ExternalLink className="h-3 w-3" />
         Google
@@ -54,7 +66,7 @@ export function FlightProviderLinks({ flight, compact = false, showWhatsApp = tr
             ? "bg-emerald-600 text-white shadow-sm ring-1 ring-emerald-400/60 hover:bg-emerald-500"
             : "border border-emerald-500/30 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/30"
         )}
-        title="Abrir na Kiwi.com"
+        title={`Abrir resultados na Kiwi.com (${fullSummary})`}
       >
         Kiwi
       </a>
@@ -63,7 +75,7 @@ export function FlightProviderLinks({ flight, compact = false, showWhatsApp = tr
         target="_blank"
         rel="noopener noreferrer"
         className={cn(btnCls, "border border-sky-500/30 bg-sky-500/15 text-sky-300 hover:bg-sky-500/30")}
-        title="Abrir no Skyscanner"
+        title={`Abrir resultados no Skyscanner (${paxSummary} — ajuste malas no filtro interno do site)`}
       >
         <Plane className="h-3 w-3" />
         Sky
@@ -73,7 +85,7 @@ export function FlightProviderLinks({ flight, compact = false, showWhatsApp = tr
         target="_blank"
         rel="noopener noreferrer"
         className={cn(btnCls, "border border-amber-500/30 bg-amber-500/15 text-amber-300 hover:bg-amber-500/30")}
-        title="Abrir no Kayak"
+        title={`Abrir resultados no Kayak (${fullSummary})`}
       >
         Kayak
       </a>
