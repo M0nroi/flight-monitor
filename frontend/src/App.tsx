@@ -979,7 +979,7 @@ export default function App() {
                         months_ahead: 18,
                       })
                     }
-                    onScanDestStrategies={(destCode, maxJumpsOverride) =>
+                    onScanDestStrategies={(destCode, maxJumpsOverride, targetYearMonth) =>
                       handleScanStrategies({
                         origin: originFilter,
                         destinations: [destCode],
@@ -987,6 +987,7 @@ export default function App() {
                         transfer_buffer_days: config?.search?.smart_routing?.transfer_buffer_days ?? 1,
                         preferred_hubs: config?.search?.smart_routing?.preferred_hubs ?? [],
                         months_ahead: 18,
+                        target_year_month: targetYearMonth,
                         fetch_live: true,
                         save_preferences: false,
                       })

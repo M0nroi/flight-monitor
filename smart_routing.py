@@ -1409,6 +1409,7 @@ class SmartRoutingEngine:
         external_cancel_event: threading.Event | None = None,
         months_ahead: int = 18,
         search_overrides: dict[str, Any] | None = None,
+        target_year_month: str | None = None,
     ) -> list[dict[str, Any]]:
         """
         Executa a análise inteligente de Estratégias & Jumps (1..N saltos, padrão 1)
@@ -1431,6 +1432,11 @@ class SmartRoutingEngine:
                 c.strip().upper() for c in preferred_hubs_override if c and IATA_RE.match(c.strip().upper())
             ]
         horizon_months = max(1, min(18, int(months_ahead or 18)))
+        clean_target_ym = (
+            target_year_month.strip()
+            if isinstance(target_year_month, str) and re.match(r"^\d{4}-\d{2}$", target_year_month.strip())
+            else None
+        )
 
         all_dest_items = list(search_cfg.get("destinations") or [])
         configured_codes = [str(d.get("code", "")).upper() for d in all_dest_items if d.get("code")]
@@ -1469,7 +1475,11 @@ class SmartRoutingEngine:
                 "is_running": True,
                 "mode": "live_18m" if fetch_live else "db_18m",
                 "max_jumps": sr_cfg["max_jumps"],
-                "current_task": f"Mapeando grade de {horizon_months} meses nos destinos selecionados...",
+                "current_task": (
+                    f"Analisando melhor estratégia para {format_month_name(clean_target_ym)}..."
+                    if clean_target_ym
+                    else f"Mapeando grade de {horizon_months} meses nos destinos selecionados..."
+                ),
                 "completed": 0,
                 "total": max(1, len(default_origins) * len(target_dests)),
                 "progress": 0.02,
@@ -1532,13 +1542,34 @@ class SmartRoutingEngine:
                     orig, dest_item, configured_codes, search_cfg, route_sr_cfg,
                     monthly_cache=monthly_cache,
                     existing_routes=existing_routes,
-                    need_gap_ranking=fetch_live,
-                    months_ahead=horizon_months,
+                    need_gap_ranking=fetch_live and not clean_target_ym,
+                    months_ahead=max(horizon_months, 18) if clean_target_ym else horizon_months,
                 )
+                if clean_target_ym:
+                    exact_w = [w for w in windows if w.get("year_month") == clean_target_ym]
+                    if not exact_w:
+                        # Monta janela sintética no meio do mês solicitado (ex.: quarta-feira dia 15)
+                        y_num, m_num = map(int, clean_target_ym.split("-"))
+                        sample_dt = datetime(y_num, m_num, 15)
+                        min_stay = int(dest_item.get("min_stay_days") or search_cfg.get("default_min_stay_days", 7))
+                        max_stay = int(dest_item.get("max_stay_days") or search_cfg.get("default_max_stay_days", 12))
+                        stay = max(1, (min_stay + max_stay) // 2)
+                        trip_t = dest_item.get("trip_type") or search_cfg.get("default_trip_type", "round-trip")
+                        exact_w = [{
+                            "year_month": clean_target_ym,
+                            "departure_date": format_iso_date(sample_dt),
+                            "return_date": format_iso_date(sample_dt + timedelta(days=stay)) if trip_t == "round-trip" else None,
+                            "direct_min": None,
+                            "potential_gap": 9999.0,
+                        }]
+                    windows = exact_w
+
                 if not windows:
                     continue
 
-                if fetch_live:
+                if clean_target_ym:
+                    run_plan = [(w, fetch_live) for w in windows]
+                elif fetch_live:
                     # Seleciona meses distribuídos ao longo de todo o horizonte (priorizando maior gap + cobertura mensal!)
                     by_priority = sorted(
                         windows,

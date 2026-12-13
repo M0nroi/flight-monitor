@@ -14,8 +14,10 @@ import {
   Radar,
   Save,
   ShieldCheck,
+  Sparkles,
   TrainFront,
   TrendingDown,
+  X,
   Zap,
 } from "lucide-react";
 import {
@@ -48,7 +50,7 @@ interface DestinationDetailViewProps {
   filters: DynamicFiltersState;
   onFiltersChange: (next: DynamicFiltersState) => void;
   onTriggerRecScan: (force: boolean) => void;
-  onScanDestStrategies?: (destCode: string, maxJumps?: number) => void;
+  onScanDestStrategies?: (destCode: string, maxJumps?: number, targetYearMonth?: string) => void;
   onUpdateRouteConfig?: (updated: DestinationConfig, reanalyze?: boolean) => Promise<void> | void;
   onOpenStrategies?: () => void;
   strategiesBusy?: boolean;
@@ -76,6 +78,89 @@ export function DestinationDetailView({
 
   const flights = data?.flights || [];
   const filteredFlights = useMemo(() => applyFlightFilters(flights, filters), [flights, filters]);
+
+  const selectedMonthAnalysis = useMemo(() => {
+    const ym = filters.selectedMonth;
+    if (!ym || !data) return null;
+
+    const gridCell = (data.full_18m_grid || []).find((c) => c.year_month === ym) || null;
+    const monthStat = (data.monthly_stats || []).find((m) => m.year_month === ym) || null;
+    const monthStrategies = (data.smart_strategies || [])
+      .filter((s) => s.year_month === ym)
+      .sort((a, b) => {
+        if (Boolean(a.is_cheaper_than_direct) !== Boolean(b.is_cheaper_than_direct)) {
+          return a.is_cheaper_than_direct ? -1 : 1;
+        }
+        if ((b.net_savings || 0) !== (a.net_savings || 0)) {
+          return (b.net_savings || 0) - (a.net_savings || 0);
+        }
+        return (a.total_price || 999999) - (b.total_price || 999999);
+      });
+
+    const bestStrategy = monthStrategies[0] || null;
+    const matchingDirectFlights = flights
+      .filter((f) => (f.departure_date || "").startsWith(ym))
+      .sort((a, b) => (a.price || 999999) - (b.price || 999999));
+
+    const bestDirectFlight =
+      matchingDirectFlights[0] ||
+      (monthStat && monthStat.cheapest_date
+        ? {
+            origin: monthStat.origin || (data.origin !== "ALL" ? data.origin : "GRU"),
+            destination: monthStat.destination || data.destination,
+            departure_date: monthStat.cheapest_date,
+            return_date: monthStat.cheapest_return_date || null,
+            price: monthStat.min_price,
+            currency: "BRL",
+            airlines: monthStat.cheapest_airline || "N/A",
+            stops: 0,
+            duration_minutes: 0,
+            adults: data.search_params?.adults ?? 1,
+            children: data.search_params?.children ?? 0,
+            carry_on_bags: data.search_params?.carry_on_bags ?? 0,
+            checked_bags: data.search_params?.checked_bags ?? 0,
+            provider: monthStat.cheapest_provider || "Google Flights",
+            google_link: monthStat.google_link,
+            kiwi_link: monthStat.kiwi_link,
+            skyscanner_link: monthStat.skyscanner_link,
+            kayak_link: monthStat.kayak_link,
+            provider_link: monthStat.provider_link || monthStat.google_link,
+          }
+        : null);
+
+    const directPrice =
+      bestDirectFlight?.price ??
+      monthStat?.min_price ??
+      gridCell?.direct_price ??
+      bestStrategy?.baseline_price ??
+      null;
+
+    const monthLabel = gridCell?.month_name || monthStat?.month_name || bestStrategy?.month_name || ym;
+    const jumpWins = Boolean(
+      bestStrategy &&
+        (bestStrategy.is_cheaper_than_direct || (directPrice !== null && bestStrategy.total_price < directPrice))
+    );
+    const effectiveSavings =
+      bestStrategy && directPrice !== null ? Math.round((directPrice - bestStrategy.total_price) * 100) / 100 : bestStrategy?.net_savings || 0;
+    const effectiveSavingsPct =
+      bestStrategy && directPrice && directPrice > 0
+        ? Math.round(((directPrice - bestStrategy.total_price) / directPrice) * 1000) / 10
+        : bestStrategy?.savings_pct || 0;
+
+    return {
+      ym,
+      monthLabel,
+      gridCell,
+      monthStat,
+      directPrice,
+      bestDirectFlight,
+      bestStrategy,
+      altStrategies: monthStrategies.slice(1, 4),
+      jumpWins,
+      effectiveSavings,
+      effectiveSavingsPct,
+    };
+  }, [filters.selectedMonth, data, flights]);
 
   const openEditor = () => {
     const rc = data?.route_config;
@@ -384,7 +469,7 @@ export function DestinationDetailView({
             <div>
               <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
                 <span>
-                  Mapa completo dos 18 meses ({monthlyStats.length}/18 com tarifa publicada · clique num mês para filtrar):
+                  Mapa completo dos 18 meses ({monthlyStats.length}/18 com tarifa publicada · clique num mês ex.: <strong>Julho</strong> para ver a melhor estratégia dele):
                 </span>
                 {filters.selectedMonth && (
                   <button
@@ -420,9 +505,7 @@ export function DestinationDetailView({
                     <button
                       key={cell.year_month}
                       type="button"
-                      disabled={!hasData}
                       onClick={() =>
-                        hasData &&
                         onFiltersChange({
                           ...filters,
                           selectedMonth: isSelected ? null : cell.year_month,
@@ -430,20 +513,20 @@ export function DestinationDetailView({
                       }
                       className={cn(
                         "rounded-xl border p-2.5 text-left transition-all",
-                        !hasData && "cursor-default border-dashed border-border/50 bg-background/25 opacity-60",
+                        !hasData && !isSelected && "border-dashed border-border/50 bg-background/25 opacity-75 hover:opacity-100",
                         isSelected
-                          ? "border-amber-400 bg-amber-500/15 ring-1 ring-amber-400/50"
+                          ? "border-amber-400 bg-amber-500/15 ring-2 ring-amber-400/50"
                           : jumpWins
-                          ? "border-emerald-500/50 bg-emerald-500/12"
+                          ? "border-emerald-500/50 bg-emerald-500/12 hover:bg-emerald-500/20"
                           : isTop
-                          ? "border-emerald-500/40 bg-emerald-500/10"
+                          ? "border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/15"
                           : hasData
-                          ? "border-border/70 bg-secondary/40 hover:border-border"
+                          ? "border-border/70 bg-secondary/40 hover:border-primary/50"
                           : ""
                       )}
                     >
                       <div className="flex items-center justify-between text-[11px] font-bold">
-                        <span className={jumpWins || isTop ? "text-emerald-300" : "text-foreground"}>
+                        <span className={isSelected ? "text-amber-300" : jumpWins || isTop ? "text-emerald-300" : "text-foreground"}>
                           {cell.month_name.slice(0, 3)} {cell.year_month.slice(2, 4)}
                         </span>
                         {jumpWins && cell.jump_savings > 0 ? (
@@ -467,13 +550,308 @@ export function DestinationDetailView({
                         ) : hasData ? (
                           `${cell.direct_provider || "Direto"} • ${cell.direct_samples || 1} of.`
                         ) : (
-                          "Ainda não aberto"
+                          "Clique p/ testar"
                         )}
                       </div>
                     </button>
                   );
                 })}
               </div>
+
+              {/* PAINEL FOCADO: MELHOR ESTRATÉGIA DO MÊS CLICADO (EX.: JULHO) */}
+              {selectedMonthAnalysis && (
+                <div className="mt-4 space-y-3 rounded-2xl border border-amber-400/50 bg-gradient-to-br from-amber-950/25 via-card to-emerald-950/25 p-4 shadow-xl">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 pb-3">
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Sparkles className="h-4 w-4 text-amber-400" />
+                        <h4 className="text-sm font-black text-foreground">
+                          Melhor Estratégia para {selectedMonthAnalysis.monthLabel} ({data.destination})
+                        </h4>
+                        {selectedMonthAnalysis.jumpWins ? (
+                          <Badge variant="emerald" className="text-[10px] font-bold">
+                            USAR JUMP · ECONOMIZE {formatBRL(selectedMonthAnalysis.effectiveSavings)} (-{selectedMonthAnalysis.effectiveSavingsPct}%)
+                          </Badge>
+                        ) : selectedMonthAnalysis.bestStrategy ? (
+                          <Badge variant="sky" className="text-[10px] font-bold">
+                            IR DIRETO VENCE NESTE MÊS
+                          </Badge>
+                        ) : (
+                          <Badge variant="amber" className="text-[10px] font-bold">
+                            JUMP AINDA NÃO CALCULADO PARA {selectedMonthAnalysis.monthLabel.toUpperCase()}
+                          </Badge>
+                        )}
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-muted-foreground">
+                        Comparativo exclusivo deste mês: tarifa normal direta × melhor rota com Jump (links já configurados com suas malas e passageiros).
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {onScanDestStrategies && (
+                        <Button
+                          variant="emerald"
+                          size="xs"
+                          disabled={Boolean(strategiesBusy)}
+                          onClick={() =>
+                            onScanDestStrategies(
+                              data.destination,
+                              data.route_config?.max_jumps ?? data.smart_routing_config?.max_jumps ?? 1,
+                              selectedMonthAnalysis.ym
+                            )
+                          }
+                        >
+                          <Radar className={cn("h-3.5 w-3.5", strategiesBusy && "animate-spin")} />
+                          {strategiesBusy
+                            ? "Calculando..."
+                            : selectedMonthAnalysis.bestStrategy
+                            ? `Recalcular ${selectedMonthAnalysis.monthLabel}`
+                            : `Calcular Jump para ${selectedMonthAnalysis.monthLabel}`}
+                        </Button>
+                      )}
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        onClick={() => onFiltersChange({ ...filters, selectedMonth: null })}
+                      >
+                        <X className="h-3.5 w-3.5" />
+                        Fechar mês
+                      </Button>
+                    </div>
+                  </div>
+
+                  {/* Comparativo Lado a Lado: Normal × Veredito × Melhor Jump do Mês */}
+                  <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
+                    {/* Coluna 1: Normal (Direto) no mês */}
+                    <div className="flex flex-col justify-between gap-2.5 rounded-xl border border-border/80 bg-background/55 p-3 lg:col-span-4">
+                      <div>
+                        <div className="flex items-center justify-between">
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+                            1. Voo Normal (Direto)
+                          </span>
+                          <Badge variant="secondary" className="text-[10px]">
+                            {selectedMonthAnalysis.monthLabel}
+                          </Badge>
+                        </div>
+                        <div
+                          className={cn(
+                            "mt-2 font-mono text-2xl font-black tabular-nums",
+                            selectedMonthAnalysis.jumpWins ? "text-slate-400 line-through" : "text-foreground"
+                          )}
+                        >
+                          {selectedMonthAnalysis.directPrice ? formatBRL(selectedMonthAnalysis.directPrice) : "Sem tarifa direta"}
+                        </div>
+                        {selectedMonthAnalysis.bestDirectFlight ? (
+                          <div className="mt-1 space-y-0.5 text-[11px] text-muted-foreground">
+                            <div className="font-semibold text-foreground/90">
+                              {selectedMonthAnalysis.bestDirectFlight.origin} ⇄ {selectedMonthAnalysis.bestDirectFlight.destination} · {selectedMonthAnalysis.bestDirectFlight.airlines}
+                            </div>
+                            <div>
+                              Ida {formatDateBR(selectedMonthAnalysis.bestDirectFlight.departure_date)}
+                              {selectedMonthAnalysis.bestDirectFlight.return_date
+                                ? ` ➔ Volta ${formatDateBR(selectedMonthAnalysis.bestDirectFlight.return_date)}`
+                                : " (Só ida)"}
+                            </div>
+                          </div>
+                        ) : (
+                          <p className="mt-1 text-[11px] text-muted-foreground">
+                            Nenhuma tarifa direta registrada neste mês ainda.
+                          </p>
+                        )}
+                      </div>
+                      {selectedMonthAnalysis.bestDirectFlight && (
+                        <FlightProviderLinks flight={selectedMonthAnalysis.bestDirectFlight} compact showWhatsApp={false} />
+                      )}
+                    </div>
+
+                    {/* Coluna 2: Veredito / Economia do mês */}
+                    <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-border/70 bg-secondary/25 p-3 text-center lg:col-span-3">
+                      {selectedMonthAnalysis.jumpWins && selectedMonthAnalysis.bestStrategy ? (
+                        <>
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-300">
+                            Recomendação do Mês
+                          </span>
+                          <div className="font-mono text-xl font-black text-emerald-400 tabular-nums">
+                            -{formatBRL(selectedMonthAnalysis.effectiveSavings)}
+                          </div>
+                          <Badge variant="emerald" className="font-mono text-xs font-bold">
+                            -{selectedMonthAnalysis.effectiveSavingsPct}% usando Jump
+                          </Badge>
+                          <span className="text-[11px] text-muted-foreground">
+                            Via <strong>{selectedMonthAnalysis.bestStrategy.path_label}</strong> ({selectedMonthAnalysis.bestStrategy.jumps} salto)
+                          </span>
+                        </>
+                      ) : selectedMonthAnalysis.bestStrategy ? (
+                        <>
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-sky-300">
+                            Recomendação do Mês
+                          </span>
+                          <div className="text-sm font-black text-sky-300">Ir no Voo Normal</div>
+                          <p className="text-[11px] text-muted-foreground">
+                            O direto está mais barato que o Jump ({formatCurrency(selectedMonthAnalysis.bestStrategy.total_price, selectedMonthAnalysis.bestStrategy.currency)}) neste mês.
+                          </p>
+                        </>
+                      ) : (
+                        <>
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-amber-300">
+                            Descubra se há Jump
+                          </span>
+                          <p className="text-[11px] text-muted-foreground">
+                            Teste hubs inteligentes (MAD, LIS, BCN, etc.) ao vivo só para <strong>{selectedMonthAnalysis.monthLabel}</strong>.
+                          </p>
+                          {onScanDestStrategies && (
+                            <Button
+                              variant="emerald"
+                              size="sm"
+                              disabled={Boolean(strategiesBusy)}
+                              onClick={() =>
+                                onScanDestStrategies(
+                                  data.destination,
+                                  data.route_config?.max_jumps ?? data.smart_routing_config?.max_jumps ?? 1,
+                                  selectedMonthAnalysis.ym
+                                )
+                              }
+                            >
+                              <Zap className="h-3.5 w-3.5" />
+                              {strategiesBusy ? "Calculando..." : `Testar Jump em ${selectedMonthAnalysis.monthLabel.slice(0, 3)}`}
+                            </Button>
+                          )}
+                        </>
+                      )}
+                    </div>
+
+                    {/* Coluna 3: Melhor Estratégia Jump do Mês */}
+                    <div
+                      className={cn(
+                        "flex flex-col justify-between gap-2.5 rounded-xl border p-3 lg:col-span-5",
+                        selectedMonthAnalysis.jumpWins
+                          ? "border-emerald-500/50 bg-emerald-500/10"
+                          : "border-border/80 bg-background/55"
+                      )}
+                    >
+                      {selectedMonthAnalysis.bestStrategy ? (
+                        (() => {
+                          const st = selectedMonthAnalysis.bestStrategy;
+                          const stLegs = st.legs && st.legs.length > 0 ? st.legs : [st.leg1, st.leg2].filter(Boolean);
+                          const stNodes =
+                            st.path_nodes && st.path_nodes.length > 0
+                              ? st.path_nodes
+                              : [st.origin, ...(st.hubs || [st.hub]).filter(Boolean), st.destination];
+                          return (
+                            <>
+                              <div>
+                                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                  <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-300">
+                                    2. Melhor Estratégia Jump ({st.jumps} salto{st.jumps > 1 ? "s" : ""})
+                                  </span>
+                                  <span className="font-mono text-xl font-black text-emerald-300 tabular-nums">
+                                    {formatCurrency(st.total_price, st.currency)}
+                                  </span>
+                                </div>
+                                <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                                  {stNodes.map((node, ni) => (
+                                    <span key={`${node}-${ni}`} className="inline-flex items-center gap-1">
+                                      {ni > 0 && <ArrowRight className="h-3 w-3 text-emerald-400" />}
+                                      <Badge variant={ni > 0 && ni < stNodes.length - 1 ? "sky" : "secondary"} className="font-mono text-[10px]">
+                                        {getAirportMeta(node).flag} {node}
+                                      </Badge>
+                                    </span>
+                                  ))}
+                                </div>
+                              </div>
+
+                              <div className="space-y-2">
+                                {stLegs.map((lg, li) =>
+                                  lg ? (
+                                    <div key={li} className="rounded-lg border border-border/70 bg-background/60 p-2 text-[11px]">
+                                      <div className="flex items-center justify-between font-bold">
+                                        <span>
+                                          Bilhete {li + 1}: {lg.origin} ⇄ {lg.destination}
+                                        </span>
+                                        <span className="font-mono text-emerald-300">
+                                          {formatCurrency(lg.price, lg.currency || st.currency)}
+                                        </span>
+                                      </div>
+                                      <div className="mb-1.5 text-[10px] text-muted-foreground">
+                                        {formatDateBR(lg.departure_date)}
+                                        {lg.return_date ? ` ➔ ${formatDateBR(lg.return_date)}` : ""} · {lg.airlines}
+                                      </div>
+                                      <FlightProviderLinks flight={lg} compact showWhatsApp={false} />
+                                    </div>
+                                  ) : null
+                                )}
+                              </div>
+
+                              <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[10px]">
+                                {st.ground_tips && st.ground_tips.length > 0 ? (
+                                  <span className="inline-flex items-center gap-1 text-sky-300">
+                                    <TrainFront className="h-3 w-3" />
+                                    Alternativa terrestre: {st.ground_tips[0].mode} (~{formatBRL(st.ground_tips[0].est_cost_brl)})
+                                  </span>
+                                ) : (
+                                  <span className="text-muted-foreground">Self-transfer com folga configurada</span>
+                                )}
+                                <div className="flex items-center gap-1.5">
+                                  {st.google_multicity_link && (
+                                    <a
+                                      href={st.google_multicity_link}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1 rounded border border-indigo-500/40 bg-indigo-500/15 px-2 py-0.5 font-semibold text-indigo-300 hover:bg-indigo-500/25"
+                                    >
+                                      <ExternalLink className="h-2.5 w-2.5" />
+                                      Google Multi-City
+                                    </a>
+                                  )}
+                                  {st.kayak_multicity_link && (
+                                    <a
+                                      href={st.kayak_multicity_link}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 font-semibold text-amber-300 hover:bg-amber-500/25"
+                                    >
+                                      Kayak Multi-City
+                                    </a>
+                                  )}
+                                </div>
+                              </div>
+                            </>
+                          );
+                        })()
+                      ) : (
+                        <div className="flex h-full flex-col items-center justify-center gap-1.5 py-4 text-center text-xs text-muted-foreground">
+                          <GitBranch className="h-5 w-5 text-emerald-400/60" />
+                          <span>Nenhuma rota Jump calculada ainda para {selectedMonthAnalysis.monthLabel}.</span>
+                          <span className="text-[11px]">Clique em <strong>Calcular Jump</strong> para buscar ao vivo agora.</span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Alternativas secundárias de Jump no mesmo mês */}
+                  {selectedMonthAnalysis.altStrategies.length > 0 && (
+                    <div className="border-t border-border/50 pt-2.5">
+                      <div className="mb-1.5 text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+                        Outras rotas Jump analisadas em {selectedMonthAnalysis.monthLabel}:
+                      </div>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                        {selectedMonthAnalysis.altStrategies.map((alt, idx) => (
+                          <div key={`${alt.id}-${idx}`} className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-background/45 px-2.5 py-1.5 text-[11px]">
+                            <span className="truncate font-mono font-bold text-foreground">{alt.path_label}</span>
+                            <div className="shrink-0 text-right">
+                              <span className="font-mono font-bold text-emerald-300">
+                                {formatCurrency(alt.total_price, alt.currency)}
+                              </span>
+                              {alt.is_cheaper_than_direct && (
+                                <span className="ml-1 text-[10px] text-emerald-400">(-{alt.savings_pct}%)</span>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </CardContent>
         </Card>

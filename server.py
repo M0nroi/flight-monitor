@@ -445,7 +445,7 @@ def healthcheck():
     """Healthcheck leve para deploy cloud (Render / HF Spaces) e Keep-Alive."""
     return {
         "status": "ok",
-        "version": "2.4-direct-links-pro",
+        "version": "2.5-month-strategy-responsive",
         "service": "flydeal-intelligence",
         "storage": "turso-cloud" if getattr(history_engine, "use_turso", False) else "sqlite-local",
         "low_memory_mode": IS_LOW_MEMORY_CLOUD,
@@ -1162,7 +1162,7 @@ def get_destination_flights(dest_code: str, origin: str | None = None):
         max_jumps=max(eff_dest_max_jumps, sr_cfg["max_jumps"]),
         adults=adults,
         children=children,
-        limit=24,
+        limit=80,
     )
     for st_item in dest_strategies:
         _refresh_strategy_links(st_item, search_cfg)
@@ -2153,6 +2153,7 @@ class SmartStrategyScanRequest(BaseModel):
     transfer_buffer_days: int | None = None
     preferred_hubs: list[str] | None = None
     months_ahead: int = 18
+    target_year_month: str | None = None
     trip_type: str | None = None
     min_stay_days: int | None = None
     max_stay_days: int | None = None
@@ -2362,6 +2363,11 @@ def trigger_smart_strategies_scan(req: SmartStrategyScanRequest):
         origins_override = _get_configured_origins(search_cfg)
 
     dests_override = [d.strip().upper() for d in req.destinations if d and d.strip()] if req.destinations else None
+    target_ym = (
+        req.target_year_month.strip()
+        if isinstance(req.target_year_month, str) and re.match(r"^\d{4}-\d{2}$", req.target_year_month.strip())
+        else None
+    )
 
     if not req.fetch_live:
         found = smart_router.run_configured_18m_scan(
@@ -2374,6 +2380,7 @@ def trigger_smart_strategies_scan(req: SmartStrategyScanRequest):
             fetch_live=False,
             months_ahead=horizon,
             search_overrides=search_overrides,
+            target_year_month=target_ym,
         )
         cheaper = sum(1 for s in found if s.get("is_cheaper_than_direct"))
         return {
@@ -2383,7 +2390,12 @@ def trigger_smart_strategies_scan(req: SmartStrategyScanRequest):
             "cheaper_count": cheaper,
             "max_jumps": sr_cfg["max_jumps"],
             "months_ahead": horizon,
-            "message": f"Análise instantânea ({horizon}M) concluída: {len(found)} estratégias ({cheaper} mais baratas que o direto).",
+            "target_year_month": target_ym,
+            "message": (
+                f"Análise de {format_month_name(target_ym)} concluída: {len(found)} estratégias ({cheaper} mais baratas)."
+                if target_ym
+                else f"Análise instantânea ({horizon}M) concluída: {len(found)} estratégias ({cheaper} mais baratas que o direto)."
+            ),
         }
 
     if smart_router.get_status().get("is_running"):
@@ -2401,6 +2413,7 @@ def trigger_smart_strategies_scan(req: SmartStrategyScanRequest):
             "fetch_live": True,
             "months_ahead": horizon,
             "search_overrides": search_overrides,
+            "target_year_month": target_ym,
         },
         daemon=True,
     ).start()
@@ -2409,7 +2422,12 @@ def trigger_smart_strategies_scan(req: SmartStrategyScanRequest):
         "is_running": True,
         "max_jumps": sr_cfg["max_jumps"],
         "months_ahead": horizon,
-        "message": f"Garimpo inteligente de {horizon} meses iniciado (até {sr_cfg['max_jumps']} salto(s))!",
+        "target_year_month": target_ym,
+        "message": (
+            f"Calculando melhor estratégia ao vivo para {format_month_name(target_ym)} (até {sr_cfg['max_jumps']} salto(s))!"
+            if target_ym
+            else f"Garimpo inteligente de {horizon} meses iniciado (até {sr_cfg['max_jumps']} salto(s))!"
+        ),
     }
 
 

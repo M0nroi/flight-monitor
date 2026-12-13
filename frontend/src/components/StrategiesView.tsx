@@ -73,6 +73,7 @@ export interface StrategyScanPayload {
   transfer_buffer_days: number;
   preferred_hubs: string[];
   months_ahead: number;
+  target_year_month?: string;
   trip_type?: string;
   min_stay_days?: number;
   max_stay_days?: number;
@@ -846,6 +847,77 @@ export function StrategiesView({
                 );
               })}
             </div>
+
+            {selectedMonth !== "ALL" &&
+              (() => {
+                const cell = full18mGrid.find((c) => c.year_month === selectedMonth);
+                  return cell ? (
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-400/50 bg-amber-500/10 p-3 text-xs">
+                      <div className="space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2 font-bold text-foreground">
+                          <Sparkles className="h-3.5 w-3.5 text-amber-400" />
+                          <span>Melhor Estratégia para {cell.month_name}:</span>
+                          {cell.winner === "jump" && cell.jump_price ? (
+                            <Badge variant="emerald" className="text-[10px]">
+                              USAR JUMP ({cell.jump_path}) · {formatBRL(cell.jump_price)} (-{cell.jump_savings_pct}%)
+                            </Badge>
+                          ) : cell.direct_price ? (
+                            <Badge variant="sky" className="text-[10px]">
+                              Direto: {formatBRL(cell.direct_price)} {cell.jump_price ? `× Jump: ${formatBRL(cell.jump_price)}` : "(Jump ainda não calculado)"}
+                            </Badge>
+                          ) : (
+                            <Badge variant="amber" className="text-[10px]">
+                              Sem cálculo salvo ainda para este mês
+                            </Badge>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-muted-foreground">
+                          Lista abaixo filtrada para <strong>{cell.month_name}</strong>. Você pode recalcular ao vivo apenas este mês em poucos segundos.
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button
+                          variant="emerald"
+                          size="xs"
+                          disabled={isRunning}
+                          onClick={() =>
+                            onScanStrategies({
+                              origin: selectedOrigins.length === 1 ? selectedOrigins[0] : "ALL",
+                              origins: selectedOrigins,
+                              destinations:
+                                viewDestFilter !== "ALL"
+                                  ? [viewDestFilter]
+                                  : selectedDestinations.length > 0
+                                  ? selectedDestinations
+                                  : undefined,
+                              max_jumps: maxJumps,
+                              transfer_buffer_days: bufferDays,
+                              preferred_hubs: parsedPreferredHubs,
+                              months_ahead: monthsAhead,
+                              target_year_month: selectedMonth,
+                              trip_type: tripType,
+                              min_stay_days: minStay,
+                              max_stay_days: maxStay,
+                              adults,
+                              children,
+                              carry_on_bags: carryOn,
+                              checked_bags: checkedBags,
+                              seat_type: seatType,
+                              fetch_live: true,
+                              save_preferences: false,
+                            })
+                          }
+                        >
+                          <Zap className="h-3.5 w-3.5" />
+                          Calcular Jump só para {cell.month_name.slice(0, 3)}
+                        </Button>
+                        <Button variant="outline" size="xs" onClick={() => setSelectedMonth("ALL")}>
+                          Ver todos os meses
+                        </Button>
+                      </div>
+                    </div>
+                  ) : null;
+                })()}
 
             {chartData.length > 0 && (
               <div className="h-52 w-full rounded-xl border border-border/60 bg-background/40 p-2">

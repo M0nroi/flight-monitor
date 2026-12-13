@@ -220,8 +220,10 @@ export function AirportCombobox({
               width: coords.width,
               top: coords.openUpward ? undefined : coords.top,
               bottom: coords.openUpward ? window.innerHeight - coords.top : undefined,
-              zIndex: 9999,
+              zIndex: 2147483000,
               backgroundColor: "#0b1220",
+              pointerEvents: "auto",
+              isolation: "isolate",
             }}
             className="rounded-xl border border-slate-700/90 bg-[#0b1220] p-1.5 text-popover-foreground shadow-[0_24px_64px_rgba(0,0,0,0.85)] ring-1 ring-white/10"
           >
