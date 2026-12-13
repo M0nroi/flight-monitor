@@ -186,5 +186,18 @@
     "export_json": true,
     "csv_path": "precos_encontrados.csv",
     "json_path": "precos_encontrados.json"
+  },
+  "intelligence": {
+    "miles_cpm": {
+      "smiles": 17.5,
+      "latam_pass": 26.0,
+      "tudoazul": 18.5,
+      "iberia_avios": 56.0,
+      "tap_miles_go": 42.0,
+      "aadvantage": 72.0
+    },
+    "transfer_bonus_pct": 80.0,
+    "fx_spread_iof_pct": 2.2,
+    "include_baggage_all_in": true
   }
 }

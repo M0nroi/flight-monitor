@@ -372,7 +372,7 @@ export interface ValidationReport {
   checked_at: string;
 }
 
-export type WorkspaceId = "search" | "strategies" | "deals" | "countries" | "destinations";
+export type WorkspaceId = "client" | "search" | "strategies" | "deals" | "countries" | "destinations";
 export type AdvancedSearchMode = "flexible" | "hub_combo" | "open_jaw";
 
 export interface GroundTip {
@@ -623,4 +623,176 @@ export interface AdvancedSearchResponse {
     checked_at: string;
   } | null;
   last_run: string | null;
+}
+
+export interface IntelligenceConfig {
+  miles_cpm: Record<string, number>;
+  transfer_bonus_pct: number;
+  fx_spread_iof_pct: number;
+  include_baggage_all_in: boolean;
+}
+
+export interface BaggageAllInInfo {
+  base_price_brl: number;
+  estimated_checked_bag_fee_brl: number;
+  all_in_price_brl: number;
+  bag_fee_reason: string;
+  is_ultra_low_cost: boolean;
+  has_low_cost_bag_trap: boolean;
+}
+
+export interface MilesOptionItem {
+  program_id: string;
+  program_name: string;
+  badge: string;
+  model_type: "tabela_fixa" | "estimativa_mercado" | string;
+  note: string;
+  corridor: string;
+  season_label: string;
+  points_per_pax: number;
+  total_points: number;
+  cpm_brl: number;
+  cpm_with_bonus_brl: number;
+  bonus_pct_applied: number;
+  taxes_brl: number;
+  extra_bag_fee_brl: number;
+  bags_included_per_pax: number;
+  total_brl: number;
+  total_brl_with_bonus: number;
+  savings_vs_cash_brl: number;
+  savings_vs_cash_pct: number;
+  savings_with_bonus_brl: number;
+  savings_with_bonus_pct: number;
+  is_cheaper_than_cash: boolean;
+  is_cheaper_with_bonus: boolean;
+  program_link: string;
+  seats_aero_link: string;
+}
+
+export interface StopoverOpportunity {
+  airline: string;
+  hub: string;
+  hubs: string[];
+  max_days: number;
+  title: string;
+  benefit: string;
+  url: string;
+}
+
+export interface ClientRouteIntelligence {
+  code: string;
+  name: string;
+  origin: string;
+  best_month_name?: string | null;
+  best_year_month?: string | null;
+  departure_date?: string | null;
+  return_date?: string | null;
+  months_covered: number;
+  decision?: RouteDecision | null;
+  direct: {
+    base_price_brl: number | null;
+    baggage?: BaggageAllInInfo | null;
+    all_in_price_brl: number | null;
+    airline?: string | null;
+    provider?: string | null;
+    stops?: number | null;
+    duration_minutes?: number | null;
+    google_link?: string | null;
+    kiwi_link?: string | null;
+    skyscanner_link?: string | null;
+    kayak_link?: string | null;
+    provider_link?: string | null;
+  };
+  jump?: {
+    path_label: string;
+    jumps: number;
+    year_month?: string | null;
+    month_name?: string | null;
+    base_price_brl: number;
+    estimated_checked_bag_fee_brl: number;
+    all_in_price_brl: number;
+    savings_all_in_brl: number;
+    savings_all_in_pct: number;
+    beats_direct_all_in: boolean;
+    has_low_cost_bag_trap: boolean;
+    google_multicity_link?: string | null;
+    kayak_multicity_link?: string | null;
+    legs?: FlightRecord[];
+  } | null;
+  miles: {
+    corridor: string;
+    season_label: string;
+    best_option?: MilesOptionItem | null;
+    options: MilesOptionItem[];
+    links: Record<string, string>;
+  };
+  stopovers: StopoverOpportunity[];
+  winner: {
+    strategy: "direct" | "jump" | "miles";
+    label: string;
+    all_in_price_brl: number | null;
+    savings_vs_direct_brl: number;
+    savings_vs_direct_pct: number;
+  };
+  proposal_whatsapp_text: string;
+}
+
+export interface ClientConsolidatedResponse {
+  origin: string;
+  generated_at: string;
+  intelligence_config: IntelligenceConfig;
+  search_profile: {
+    adults: number;
+    children: number;
+    infants_on_lap: number;
+    carry_on_bags: number;
+    checked_bags: number;
+    seat_type: string;
+    currency: string;
+  };
+  summary: {
+    total_routes: number;
+    wins_direct: number;
+    wins_jump: number;
+    wins_miles: number;
+    max_savings_brl: number;
+    best_opportunity?: {
+      code: string;
+      name: string;
+      strategy: "direct" | "jump" | "miles";
+      label: string;
+      all_in_price_brl: number | null;
+      savings_vs_direct_brl: number;
+      savings_vs_direct_pct: number;
+    } | null;
+  };
+  routes: ClientRouteIntelligence[];
+}
+
+export interface CurrencyArbitrageQuote {
+  market_id: string;
+  label: string;
+  gl: string;
+  currency: string;
+  native_price: number;
+  fx_rate_used: number;
+  spread_iof_pct: number;
+  net_brl: number;
+  airlines: string;
+  stops: number;
+  url: string;
+}
+
+export interface CurrencyArbitrageResponse {
+  origin: string;
+  destination: string;
+  departure_date: string;
+  return_date?: string | null;
+  fx_spread_iof_pct: number;
+  best_market?: CurrencyArbitrageQuote | null;
+  br_reference_brl?: number | null;
+  savings_brl: number;
+  savings_pct: number;
+  quotes: CurrencyArbitrageQuote[];
+  checked_at: string;
 }

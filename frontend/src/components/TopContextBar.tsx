@@ -40,6 +40,10 @@ export function TopContextBar({
   const destItem = s?.destinations?.find((d) => d.code.toUpperCase() === activeDestCode.toUpperCase());
 
   const headerMeta: Record<WorkspaceId, { title: string; desc: string }> = {
+    client: {
+      title: "Central Inteligente do Cliente",
+      desc: "Visão consolidada Normal × Jump × Milhas (Preço Real All-In com malas, Stopover grátis e Arbitragem de Moeda)",
+    },
     search: {
       title: "Buscador Avançado de Preços",
       desc: "Garimpo multi-origem, matriz de calor, Jumps Multi-Salto, Open-Jaw e arbitragem de moeda",

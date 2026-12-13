@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Layers, MapPinned } from "lucide-react";
 import { AdvancedSearchView } from "@/components/AdvancedSearchView";
+import { ClientHubView } from "@/components/ClientHubView";
 import { ConfigDialog } from "@/components/ConfigDialog";
 import { CountryRankingView } from "@/components/CountryRankingView";
 import { DataValidationDialog } from "@/components/DataValidationDialog";
@@ -20,10 +21,12 @@ import type {
   AdvancedSearchRequest,
   AdvancedSearchResponse,
   AppConfig,
+  ClientConsolidatedResponse,
   CountryRankingsResponse,
   DestinationDetailResponse,
   DynamicFiltersState,
   FlightRecord,
+  IntelligenceConfig,
   MonitorStatus,
   OriginFilter,
   OverviewMap,
@@ -52,12 +55,20 @@ const DEFAULT_FILTERS: DynamicFiltersState = {
 };
 
 function isValidWorkspace(val: string | null): val is WorkspaceId {
-  return val === "search" || val === "strategies" || val === "deals" || val === "countries" || val === "destinations";
+  return (
+    val === "client" ||
+    val === "search" ||
+    val === "strategies" ||
+    val === "deals" ||
+    val === "countries" ||
+    val === "destinations"
+  );
 }
 
 export default function App() {
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [overview, setOverview] = useState<OverviewMap>({});
+  const [clientOverview, setClientOverview] = useState<ClientConsolidatedResponse | null>(null);
   const [deals, setDeals] = useState<FlightRecord[]>([]);
   const [countryRankings, setCountryRankings] = useState<CountryRankingsResponse | null>(null);
   const [destDetail, setDestDetail] = useState<DestinationDetailResponse | null>(null);
@@ -77,7 +88,7 @@ export default function App() {
     } catch {
       // ignore
     }
-    return "search";
+    return "client";
   });
 
   const [activeDestCode, setActiveDestCode] = useState<string>(() => {
@@ -166,7 +177,10 @@ export default function App() {
       if (ws === "search") return;
       setLoadingTab(true);
       try {
-        if (ws === "strategies") {
+        if (ws === "client") {
+          const res = await fetch(`/api/client-overview?origin=${orig}`);
+          if (res.ok) setClientOverview(await res.json());
+        } else if (ws === "strategies") {
           const effStratDest = (stratDestOverride ?? strategyDestFilterRef.current ?? "ALL").toUpperCase();
           const destQuery = effStratDest && effStratDest !== "ALL" ? `&destination=${encodeURIComponent(effStratDest)}` : "";
           const res = await fetch(`/api/strategies?origin=${orig}${destQuery}&months_ahead=18`);
@@ -352,7 +366,9 @@ export default function App() {
             .then((d: SmartStrategiesResponse | null) => d && setStrategiesData(d))
             .catch(() => {});
           fetchOverviewAndConfig(originFilter);
-          if (workspace === "destinations") {
+          if (workspace === "client") {
+            fetchWorkspaceData("client", activeDestCode, originFilter);
+          } else if (workspace === "destinations") {
             fetchWorkspaceData("destinations", activeDestCode, originFilter);
           }
         }
@@ -773,6 +789,24 @@ export default function App() {
     }
   };
 
+  const handleSaveIntelligenceConfig = async (nextIntel: Partial<IntelligenceConfig>) => {
+    try {
+      const res = await fetch("/api/intelligence/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(nextIntel),
+      });
+      if (res.ok) {
+        pushToast("Milheiro, bônus e modo All-In atualizados! Recalculando rotas...", "success");
+        await fetchWorkspaceData("client", activeDestCode, originFilter);
+      } else {
+        pushToast("Erro ao salvar parâmetros de inteligência.", "error");
+      }
+    } catch {
+      pushToast("Erro de conexão ao salvar parâmetros de milhas/bagagem.", "error");
+    }
+  };
+
   const handleSaveConfig = async (nextConfig: AppConfig) => {
     const res = await fetch("/api/config", {
       method: "POST",
@@ -853,6 +887,30 @@ export default function App() {
         />
 
         <main className="mx-auto max-w-6xl px-4 pb-16 pt-5 sm:px-6">
+          {workspace === "client" && (
+            <ClientHubView
+              data={clientOverview}
+              loading={loadingTab}
+              strategiesBusy={Boolean(strategiesStatus?.is_running)}
+              onRefresh={() => fetchWorkspaceData("client", activeDestCode, originFilter)}
+              onSaveIntelligenceConfig={handleSaveIntelligenceConfig}
+              onOpenDestinationDetail={(code) => handleSelectDestinationCode(code)}
+              onScanDestJump={(destCode, targetYearMonth) =>
+                handleScanStrategies({
+                  origin: originFilter,
+                  destinations: [destCode],
+                  max_jumps: config?.search?.smart_routing?.max_jumps ?? 1,
+                  transfer_buffer_days: config?.search?.smart_routing?.transfer_buffer_days ?? 1,
+                  preferred_hubs: config?.search?.smart_routing?.preferred_hubs ?? [],
+                  months_ahead: 18,
+                  target_year_month: targetYearMonth,
+                  fetch_live: true,
+                  save_preferences: false,
+                })
+              }
+            />
+          )}
+
           {workspace === "search" && (
             <AdvancedSearchView
               config={config}

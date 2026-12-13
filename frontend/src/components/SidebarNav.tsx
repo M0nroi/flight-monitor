@@ -9,6 +9,7 @@ import {
   SearchCode,
   Settings2,
   ShieldCheck,
+  Sparkles,
   Trophy,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -76,6 +77,7 @@ export function SidebarNav({
     badge?: string;
     badgeVariant?: "default" | "amber" | "emerald" | "secondary";
   }[] = [
+    { id: "client", label: "Central do Cliente", icon: Sparkles, badge: "3-EM-1", badgeVariant: "emerald" },
     { id: "search", label: "Buscador Avançado", icon: SearchCode, badge: "PRO", badgeVariant: "default" },
     {
       id: "strategies",

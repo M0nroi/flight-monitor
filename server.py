@@ -33,6 +33,11 @@ from smart_routing import (
     generate_18_month_keys,
     normalize_smart_routing_config,
 )
+from travel_intelligence import (
+    build_consolidated_route_intelligence,
+    normalize_intelligence_config,
+    run_currency_arbitrage_probe,
+)
 from validators import (
     METROPOLITAN_AIRPORTS,
     audit_payload_batch,
@@ -124,6 +129,8 @@ _config_cache_lock = threading.Lock()
 _config_cache: tuple[float, dict[str, Any] | None] = (0.0, None)
 _validation_cache_lock = threading.Lock()
 _validation_cache: tuple[float, dict[str, Any] | None] = (0.0, None)
+_client_overview_cache_lock = threading.Lock()
+_client_overview_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 
 
 def _ensure_future_date_window(dep_start: str | None, dep_end: str | None) -> tuple[str, str]:
@@ -190,6 +197,8 @@ def save_config(cfg: dict[str, Any]) -> None:
         _config_cache = (time.time(), json.loads(json.dumps(cfg)))
     with _validation_cache_lock:
         _validation_cache = (0.0, None)
+    with _client_overview_cache_lock:
+        _client_overview_cache.clear()
 
 
 def _get_all_active_airport_codes(destinations: list[dict[str, Any]]) -> list[str]:
@@ -445,7 +454,7 @@ def healthcheck():
     """Healthcheck leve para deploy cloud (Render / HF Spaces) e Keep-Alive."""
     return {
         "status": "ok",
-        "version": "2.5-month-strategy-responsive",
+        "version": "3.0-client-intelligence",
         "service": "flydeal-intelligence",
         "storage": "turso-cloud" if getattr(history_engine, "use_turso", False) else "sqlite-local",
         "low_memory_mode": IS_LOW_MEMORY_CLOUD,
@@ -2461,6 +2470,198 @@ def get_advanced_search_status():
 def stop_advanced_search():
     """Interrompe a busca avançada ao vivo em execução."""
     return adv_search_engine.stop()
+
+
+class IntelligenceConfigUpdateRequest(BaseModel):
+    miles_cpm: dict[str, float] | None = None
+    transfer_bonus_pct: float | None = None
+    fx_spread_iof_pct: float | None = None
+    include_baggage_all_in: bool | None = None
+
+
+class CurrencyArbitrageRequest(BaseModel):
+    origin: str
+    destination: str
+    departure_date: str
+    return_date: str | None = None
+    adults: int | None = None
+    children: int | None = None
+    infants_on_lap: int | None = None
+    carry_on_bags: int | None = None
+    checked_bags: int | None = None
+    seat_type: str | None = None
+    max_stops: int | None = None
+    fx_spread_iof_pct: float | None = None
+
+
+@app.get("/api/client-overview")
+def get_client_consolidated_overview(origin: str | None = None, refresh: bool = False):
+    """
+    Visão Consolidada e Inteligente para o Cliente:
+    Compara em um só painel para todos os destinos monitorados:
+      1) Voo Normal (Base + Custo Real All-In com Bagagem)
+      2) Melhor Estratégia Jump (All-In por trecho + alerta Low-Cost)
+      3) Melhor Emissão em Milhas (Tabela Fixa / Mercado + Bônus de Transferência)
+      4) Stopovers Gratuitos Oficiais + Texto de Proposta pronto para WhatsApp.
+    """
+    eff_origin = (origin or "ALL").strip().upper()
+    now = time.time()
+    if not refresh:
+        with _client_overview_cache_lock:
+            cached = _client_overview_cache.get(eff_origin)
+            if cached and (now - cached[0]) < 45.0:
+                return cached[1]
+
+    cfg = load_config()
+    search_cfg = cfg.get("search", {})
+    intel_cfg = normalize_intelligence_config(cfg.get("intelligence"))
+    configured_origins = _get_configured_origins(search_cfg)
+    adults = max(1, int(search_cfg.get("adults", 1) or 1))
+    children = max(0, int(search_cfg.get("children", 0) or 0))
+
+    overview_map = get_overview(origin=eff_origin)
+    all_strats = history_engine.get_smart_strategies(
+        origin=eff_origin,
+        allowed_origins=configured_origins,
+        max_jumps=3,
+        adults=adults,
+        children=children,
+        limit=250,
+    )
+    best_strat_by_dest: dict[str, dict[str, Any]] = {}
+    for st in all_strats:
+        _refresh_strategy_links(st, search_cfg)
+        dcode = (st.get("destination") or "").upper()
+        if not dcode:
+            continue
+        cur = best_strat_by_dest.get(dcode)
+        st_sav = float(st.get("net_savings_brl") if st.get("net_savings_brl") is not None else (st.get("net_savings") or 0.0))
+        st_tot = float(st.get("total_price_brl") or st.get("total_price") or 999999.0)
+        if cur is None:
+            best_strat_by_dest[dcode] = st
+        else:
+            c_sav = float(cur.get("net_savings_brl") if cur.get("net_savings_brl") is not None else (cur.get("net_savings") or 0.0))
+            c_tot = float(cur.get("total_price_brl") or cur.get("total_price") or 999999.0)
+            if (st.get("is_cheaper_than_direct") and not cur.get("is_cheaper_than_direct")) or (
+                st_sav > c_sav or (st_sav == c_sav and st_tot < c_tot)
+            ):
+                best_strat_by_dest[dcode] = st
+
+    routes: list[dict[str, Any]] = []
+    for code, ov_item in overview_map.items():
+        routes.append(
+            build_consolidated_route_intelligence(
+                dest_code=code,
+                dest_name=str(ov_item.get("name") or code),
+                origin=eff_origin,
+                overview_item=ov_item,
+                best_strategy=best_strat_by_dest.get(code),
+                search_cfg=search_cfg,
+                intel_cfg=intel_cfg,
+            )
+        )
+
+    routes.sort(
+        key=lambda r: (
+            -float((r.get("winner") or {}).get("savings_vs_direct_brl") or 0.0),
+            float((r.get("winner") or {}).get("all_in_price_brl") or 999999.0),
+        )
+    )
+
+    wins_direct = sum(1 for r in routes if (r.get("winner") or {}).get("strategy") == "direct")
+    wins_jump = sum(1 for r in routes if (r.get("winner") or {}).get("strategy") == "jump")
+    wins_miles = sum(1 for r in routes if (r.get("winner") or {}).get("strategy") == "miles")
+    best_overall = routes[0] if routes else None
+    max_savings = max([float((r.get("winner") or {}).get("savings_vs_direct_brl") or 0.0) for r in routes] + [0.0])
+
+    payload = {
+        "origin": eff_origin,
+        "generated_at": datetime.now().isoformat(),
+        "intelligence_config": intel_cfg,
+        "search_profile": {
+            "adults": adults,
+            "children": children,
+            "infants_on_lap": int(search_cfg.get("infants_on_lap", 0) or 0),
+            "carry_on_bags": int(search_cfg.get("carry_on_bags", 0) or 0),
+            "checked_bags": int(search_cfg.get("checked_bags", 0) or 0),
+            "seat_type": search_cfg.get("seat_type", "economy"),
+            "currency": search_cfg.get("currency", "BRL"),
+        },
+        "summary": {
+            "total_routes": len(routes),
+            "wins_direct": wins_direct,
+            "wins_jump": wins_jump,
+            "wins_miles": wins_miles,
+            "max_savings_brl": round(max_savings, 2),
+            "best_opportunity": {
+                "code": best_overall["code"],
+                "name": best_overall["name"],
+                "strategy": best_overall["winner"]["strategy"],
+                "label": best_overall["winner"]["label"],
+                "all_in_price_brl": best_overall["winner"]["all_in_price_brl"],
+                "savings_vs_direct_brl": best_overall["winner"]["savings_vs_direct_brl"],
+                "savings_vs_direct_pct": best_overall["winner"]["savings_vs_direct_pct"],
+            }
+            if best_overall
+            else None,
+        },
+        "routes": routes,
+    }
+    with _client_overview_cache_lock:
+        _client_overview_cache[eff_origin] = (time.time(), payload)
+    return payload
+
+
+@app.post("/api/intelligence/config")
+def update_intelligence_config(req: IntelligenceConfigUpdateRequest):
+    """Salva personalizações de milheiro, bônus de transferência, IOF/spread e cálculo All-In."""
+    cfg = load_config()
+    cur = normalize_intelligence_config(cfg.get("intelligence"))
+    if req.miles_cpm is not None:
+        merged_cpm = dict(cur["miles_cpm"])
+        merged_cpm.update(req.miles_cpm)
+        cur["miles_cpm"] = merged_cpm
+    if req.transfer_bonus_pct is not None:
+        cur["transfer_bonus_pct"] = req.transfer_bonus_pct
+    if req.fx_spread_iof_pct is not None:
+        cur["fx_spread_iof_pct"] = req.fx_spread_iof_pct
+    if req.include_baggage_all_in is not None:
+        cur["include_baggage_all_in"] = req.include_baggage_all_in
+
+    normalized = normalize_intelligence_config(cur)
+    cfg["intelligence"] = normalized
+    save_config(cfg)
+    return {"status": "ok", "intelligence_config": normalized}
+
+
+@app.post("/api/intelligence/currency-arbitrage")
+def test_currency_arbitrage(req: CurrencyArbitrageRequest):
+    """Consulta ao vivo BR/BRL × US/USD × EU/EUR no Google Flights e calcula o valor líquido em BRL."""
+    orig = _validate_iata_or_400(req.origin, "origem")
+    dest = _validate_iata_or_400(req.destination, "destino")
+    if orig == dest:
+        raise HTTPException(status_code=400, detail="Origem e destino não podem ser iguais.")
+
+    cfg = load_config()
+    sc = cfg.get("search", {})
+    icfg = normalize_intelligence_config(cfg.get("intelligence"))
+    fx_rates = adv_search_engine._get_fx_rates()
+
+    return run_currency_arbitrage_probe(
+        origin=orig,
+        destination=dest,
+        dep_date=req.departure_date.strip(),
+        ret_date=req.return_date.strip() if req.return_date else None,
+        adults=req.adults or int(sc.get("adults", 1) or 1),
+        children=req.children if req.children is not None else int(sc.get("children", 0) or 0),
+        infants_on_lap=req.infants_on_lap if req.infants_on_lap is not None else int(sc.get("infants_on_lap", 0) or 0),
+        carry_on_bags=req.carry_on_bags if req.carry_on_bags is not None else int(sc.get("carry_on_bags", 0) or 0),
+        checked_bags=req.checked_bags if req.checked_bags is not None else int(sc.get("checked_bags", 0) or 0),
+        seat_type=req.seat_type or str(sc.get("seat_type", "economy")),
+        max_stops=req.max_stops if req.max_stops is not None else sc.get("max_stops"),
+        fx_rates=fx_rates,
+        fx_spread_iof_pct=req.fx_spread_iof_pct if req.fx_spread_iof_pct is not None else icfg["fx_spread_iof_pct"],
+    )
 
 
 def start_server(host: str = "127.0.0.1", port: int = 8000):
